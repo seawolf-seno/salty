@@ -12,7 +12,7 @@ migrate:
 
 # Load the six fictional sample students and their classes.
 seed:
-	psql "$(DATABASE_URL)" -qX -v ON_ERROR_STOP=1 -f fixtures/sample.sql
+	psql "$(DATABASE_URL)" -qX -v ON_ERROR_STOP=1 -f fixtures/01_people_classes.sql -f fixtures/02_mastery_body.sql
 
 # Runs against a throwaway database; never touches salty_dev.
 test:

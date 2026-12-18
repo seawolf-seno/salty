@@ -15,8 +15,11 @@ invented (`is_sample = true`). Real records never go in git.
 | Path | What |
 |---|---|
 | `migrations/0001_v0_1_schema.sql` | v0.1: eight areas (people, admissions, academics, formation, Forge, consent, alumni, connections) |
-| `fixtures/sample.sql` | Six fictional students, their families, two staff, five spring 2027 courses, mixed consent |
+| `migrations/0002_v0_2_mastery_body_agents.sql` | v0.2: objectives, in-person mastery checks, practice, the Body (moments, gifts, service, reflection), Frontier projects, agent runs and approvals, evidence; StudentOS additions (`locker_ref`, `section_mode`, `ai_level`, `student_ai_enabled` flag, off) |
+| `fixtures/01_people_classes.sql` | Six fictional students, their families, two staff, five spring 2027 courses, mixed consent |
+| `fixtures/02_mastery_body.sql` | 30 placeholder objectives, mastery checks, practice, 10 moments, service, modes, AI level 0 for everyone |
 | `tests/consent_gate.sql` | Consent gate and guard tests (28 checks) |
+| `tests/v02_mastery_studentos.sql` | Mastery, AI ladder, Locker pointer, mode and approval rules (22 checks) |
 | `scripts/migrate.sh` | Applies numbered migrations once each, tracked in `schema_migrations` |
 
 ## The consent gate
@@ -34,6 +37,10 @@ for that purpose is `granted`, not revoked and not expired. Other guards in the 
 - `access_log` and `audit_event` are append-only (no update, delete or truncate).
 - AI-generated rows must point to an `approved` prompt version.
 - A Forge tier cannot be granted without evidence.
+
+v0.2 guards: only staff issue mastery levels; `ai_level` stays 0 while `student_ai_enabled` is off
+(flag changes are audited); Locker pointers never carry `private` notes; approved items record who
+approved them; Frontier projects name a beneficiary.
 
 Not built yet: database roles and row-level security from `access_rule` (so today any direct
 connection can read tables without calling the gate), a rule limiting who may insert sample rows,

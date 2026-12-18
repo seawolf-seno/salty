@@ -8,9 +8,9 @@ psql "$HOST_URL" -qX -c "create database $TEST_DB"
 trap 'psql "$HOST_URL" -qX -c "drop database if exists $TEST_DB with (force)"' EXIT
 URL="${HOST_URL%/*}/$TEST_DB"
 DATABASE_URL="$URL" scripts/migrate.sh >/dev/null
-psql "$URL" -qX -v ON_ERROR_STOP=1 -f fixtures/sample.sql
+for f in fixtures/[0-9]*.sql; do psql "$URL" -qX -v ON_ERROR_STOP=1 -f "$f"; done
 fail=0
 for t in tests/*.sql; do
-  if psql "$URL" -qX -v ON_ERROR_STOP=1 -o /dev/null -f "$t" 2>&1 | sed "s/^psql:[^ ]* NOTICE:  /  /"; [ "${PIPESTATUS[0]}" -eq 0 ]; then echo "PASS $t"; else echo "FAIL $t"; fail=1; fi
+  if psql "$URL" -qX -v ON_ERROR_STOP=1 -o /dev/null -f "$t" 2>&1 | sed "s/^psql:[^ ]* NOTICE:  /  /" | grep -v "truncate cascades"; [ "${PIPESTATUS[0]}" -eq 0 ]; then echo "PASS $t"; else echo "FAIL $t"; fail=1; fi
 done
 exit $fail

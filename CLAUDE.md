@@ -1,5 +1,7 @@
 # salty
 
+Fizzy: PacOS board, card #76.
+
 Shared context: `~/pacifica/CLAUDE.md` (read it first). This repo's one job: be the school record
 (PostgreSQL schema, migrations, fictional fixtures) with the consent gate and its guards in the
 database. Roles and row-level security are not built yet, so pacifica-tools must call the gate.
@@ -20,3 +22,7 @@ database. Roles and row-level security are not built yet, so pacifica-tools must
   consent gate + guards with 28 passing checks (hardened after a privacy-guardian review: is_sample
   fixed at insert, grantor rules, no future grants, deny wins ties, no TRUNCATE, pilot audited). Runs locally in Podman only (`salty_dev`).
   Next: v0.2 migration (mastery, Body, agents, evidence) is night task 01.
+- 2026-12-18 (later): v0.2 done in the day session instead of overnight: migration 0002 (mastery,
+  practice, the Body, Frontier on v0.1's project, agent_run/approval_item, evidence) plus StudentOS's
+  locker_ref, section_mode, ai_level and the student_ai_enabled flag (off). 50 checks pass. Fictional
+  data, local Podman only. Next: roles + RLS; real course maps from OmaMastery replace the placeholders.
