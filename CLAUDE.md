@@ -26,3 +26,6 @@ database. Roles and row-level security are not built yet, so pacifica-tools must
   practice, the Body, Frontier on v0.1's project, agent_run/approval_item, evidence) plus StudentOS's
   locker_ref, section_mode, ai_level and the student_ai_enabled flag (off). 50 checks pass. Fictional
   data, local Podman only. Next: roles + RLS; real course maps from OmaMastery replace the placeholders.
+- 2026-12-18 (later): `scripts/import_objectives.py` + `make import-drafts`: OmaMastery plan.toml →
+  objective (upsert). All 69 draft objectives import cleanly into a throwaway DB; salty_dev keeps the
+  placeholders until Seno approves the drafts.

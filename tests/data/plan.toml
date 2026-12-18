@@ -1,0 +1,15 @@
+# Fictional test plan: one existing code (updated) and one new code (added).
+[[objective]]
+id = "tf-01"
+code = "TF-01"
+sort = 1
+title = "Command line"
+i_can = "I can use the terminal (updated by the import test)."
+in_person_check = "At the desk, AI off: it's a test check with an apostrophe."
+
+[[objective]]
+id = "tf-90"
+code = "TF-90"
+sort = 90
+i_can = "I can pass the import test."
+in_person_check = "The test runner checks the row."

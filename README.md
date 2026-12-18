@@ -20,6 +20,7 @@ invented (`is_sample = true`). Real records never go in git.
 | `fixtures/02_mastery_body.sql` | 30 placeholder objectives, mastery checks, practice, 10 moments, service, modes, AI level 0 for everyone |
 | `tests/consent_gate.sql` | Consent gate and guard tests (28 checks) |
 | `tests/v02_mastery_studentos.sql` | Mastery, AI ladder, Locker pointer, mode and approval rules (22 checks) |
+| `scripts/import_objectives.py` | Loads OmaMastery `plan.toml` course maps into `objective` (upsert by course + code); `make import-drafts` loads the spring 2027 maps |
 | `scripts/migrate.sh` | Applies numbered migrations once each, tracked in `schema_migrations` |
 
 ## The consent gate

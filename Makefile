@@ -1,7 +1,7 @@
 DATABASE_URL ?= postgres://localhost/salty_dev
 export DATABASE_URL
 
-.PHONY: db-up migrate seed test reset psql
+.PHONY: db-up migrate seed test reset psql import-drafts
 
 # Start the local dev database (podman quadlet, see README).
 db-up:
@@ -25,3 +25,9 @@ reset:
 
 psql:
 	psql "$(DATABASE_URL)"
+
+# Load OmaMastery's spring 2027 course maps (run only after Seno approves the drafts).
+MAPS ?= ../omamastery/drafts/spring-2027
+import-drafts:
+	scripts/import_objectives.py TF=$(MAPS)/technology-foundations/plan.toml ACS=$(MAPS)/advanced-cs/plan.toml \
+	  APCSP=$(MAPS)/ap-csp/plan.toml PHYS=$(MAPS)/physics/plan.toml APPHY1=$(MAPS)/ap-physics-1/plan.toml
