@@ -1,0 +1,20 @@
+# salty
+
+Shared context: `~/pacifica/CLAUDE.md` (read it first). This repo's one job: be the school record
+(PostgreSQL schema, migrations, fictional fixtures) with the consent gate enforced in the database.
+
+## Rules
+
+- Public repo: fictional data only. No real names, no school email, no connection strings or secrets.
+- The consent gate lives in the database (`consent_allows`, `pilot_setting`, triggers). Never
+  bypass it in tests or fixtures; tests open and close the pilot inside a rolled-back transaction.
+- New schema goes in a new numbered migration (`migrations/NNNN_name.sql`); never edit an applied one.
+- `make test` must pass on a fresh database before any merge.
+- AI and apps reach Salty only through `pacifica-tools`.
+
+## Status log
+
+- 2026-12-18: Repo created. v0.1 schema written from the design doc as `0001`; six fictional
+  sample students (the Formation Pathways roster), parents, two staff, five spring 2027 courses;
+  consent gate + guards with 18 passing checks. Runs locally in Podman only (`salty_dev`).
+  Next: v0.2 migration (mastery, Body, agents, evidence) is night task 01.
