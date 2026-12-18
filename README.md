@@ -45,7 +45,8 @@ PublishPort=127.0.0.1:5432:5432
 Volume=salty-db-data:/var/lib/postgresql
 Environment=POSTGRES_USER=your-login-name
 Environment=POSTGRES_DB=salty_dev
-Environment=POSTGRES_HOST_AUTH_METHOD=trust   # localhost only, fictional data only
+# trust auth: safe only because the port is localhost-only and the data is fictional
+Environment=POSTGRES_HOST_AUTH_METHOD=trust
 
 [Install]
 WantedBy=default.target
