@@ -1,6 +1,6 @@
 -- Salty v0.1: Pacifica's school record.
--- Written from the design doc "Salty: Database Schema v0.1" (2026-09-22,
--- https://claude.ai/artifact/WMihdrjmvgFyS8f2PNWcNn). Eight areas, one person record for life.
+-- Written from the design doc "Salty: Database Schema v0.1" (2026-09-22).
+-- Eight areas, one person record for life.
 --
 -- Conventions (from the doc): UUID primary keys, created_at/updated_at timestamptz on every
 -- table, archived_at for soft delete, snake_case, enums or check constraints, jsonb payloads.
@@ -502,7 +502,7 @@ language sql stable as $$
     join lateral (
       select * from consent_grant c
       where c.subject_person_id = p.id and c.scope::text = p_purpose
-      order by c.granted_at desc limit 1
+      order by c.granted_at desc, (c.status = 'denied') desc, c.id limit 1   -- ties: deny wins
     ) g on true
     where p.id = p_person and p.archived_at is null
   ), false)
@@ -609,8 +609,54 @@ begin
   end if;
   return new;
 end $$;
-create trigger person_pilot_gate before insert or update of is_sample on person
+create trigger person_pilot_gate before insert on person
   for each row execute function require_pilot_for_real_people();
+
+-- is_sample is fixed at insert: flipping it either way could slip a real person past the pilot gate.
+create function forbid_is_sample_change() returns trigger language plpgsql as $$
+begin
+  if new.is_sample is distinct from old.is_sample then
+    raise exception 'person.is_sample cannot change after insert';
+  end if;
+  return new;
+end $$;
+create trigger person_is_sample_fixed before update of is_sample on person
+  for each row execute function forbid_is_sample_change();
+
+-- Consent grants: no future dates (a future grant would outrank later denials), and the grantor
+-- must be the student's parent/guardian with record access, or the subject themselves as an adult.
+create function check_consent_grant() returns trigger language plpgsql as $$
+begin
+  if new.granted_at > now() then
+    raise exception 'consent_grant.granted_at cannot be in the future';
+  end if;
+  if new.grantor_person_id = new.subject_person_id then
+    if not exists (select 1 from person where id = new.subject_person_id
+                   and birth_date is not null and birth_date <= current_date - interval '18 years') then
+      raise exception 'a person may grant their own consent only as an adult (birth_date on file, 18+)';
+    end if;
+  elsif not exists (
+    select 1 from household_member g
+    join household_member s on s.household_id = g.household_id
+    where g.person_id = new.grantor_person_id and g.relationship in ('parent', 'guardian')
+      and g.can_view_student_records
+      and s.person_id = new.subject_person_id and s.relationship = 'student') then
+    raise exception 'grantor must be a parent or guardian with record access in the student''s household';
+  end if;
+  return new;
+end $$;
+create trigger consent_grant_check before insert or update on consent_grant
+  for each row execute function check_consent_grant();
+
+-- Opening or closing the pilot is always recorded.
+create function audit_pilot_setting() returns trigger language plpgsql as $$
+begin
+  insert into audit_event (actor_person_id, table_name, row_id, action, before, after)
+  values (null, 'pilot_setting', 'true', 'update', to_jsonb(old), to_jsonb(new));
+  return new;
+end $$;
+create trigger pilot_setting_audit after update on pilot_setting
+  for each row execute function audit_pilot_setting();
 
 -- Append-only logs.
 create function forbid_change() returns trigger language plpgsql as $$
@@ -621,6 +667,14 @@ create trigger access_log_append_only before update or delete on access_log
   for each row execute function forbid_change();
 create trigger audit_event_append_only before update or delete on audit_event
   for each row execute function forbid_change();
+
+-- Row triggers don't fire on TRUNCATE; block it on the tables that must never lose rows.
+create trigger access_log_no_truncate before truncate on access_log
+  for each statement execute function forbid_change();
+create trigger audit_event_no_truncate before truncate on audit_event
+  for each statement execute function forbid_change();
+create trigger person_no_truncate before truncate on person
+  for each statement execute function forbid_change();
 
 -- created_at / updated_at on every table (doc convention), with an updated_at trigger.
 create function set_updated_at() returns trigger language plpgsql as $$

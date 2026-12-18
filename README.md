@@ -1,7 +1,8 @@
 # Salty
 
 Pacifica Christian High School's school record: one PostgreSQL database, one person record for
-life, with the consent gate enforced in the database. Part of PacOS (school-owned OS, data and AI
+life. The consent gate function and its guards live in the database; `pacifica-tools` must
+call the gate on every per-student read (row-level security that forces it is not built yet). Part of PacOS (school-owned OS, data and AI
 platform on Omarchy). AI and apps reach Salty only through `pacifica-tools`, never directly.
 
 Design: "Salty: Database Schema v0.1" (2026-09-22). This repo is that design written as SQL.
@@ -15,7 +16,7 @@ invented (`is_sample = true`). Real records never go in git.
 |---|---|
 | `migrations/0001_v0_1_schema.sql` | v0.1: eight areas (people, admissions, academics, formation, Forge, consent, alumni, connections) |
 | `fixtures/sample.sql` | Six fictional students, their families, two staff, five spring 2027 courses, mixed consent |
-| `tests/consent_gate.sql` | Consent gate and guard tests (18 checks) |
+| `tests/consent_gate.sql` | Consent gate and guard tests (28 checks) |
 | `scripts/migrate.sh` | Applies numbered migrations once each, tracked in `schema_migrations` |
 
 ## The consent gate
@@ -24,13 +25,19 @@ invented (`is_sample = true`). Real records never go in git.
 leadership has opened the pilot (or the person is a fictional sample), and their newest grant
 for that purpose is `granted`, not revoked and not expired. Other guards in the database:
 
-- Real (non-sample) people cannot be added while the pilot is closed (`pilot_setting`).
-- `person` rows are never deleted; archive them.
-- `access_log` and `audit_event` are append-only.
+- Real (non-sample) people cannot be added while the pilot is closed (`pilot_setting`), and
+  `is_sample` cannot change after insert. Opening or closing the pilot writes an `audit_event`.
+- Consent grants cannot be future-dated; a tie between a grant and a denial goes to the denial.
+  The grantor must be a parent/guardian with record access in the student's household, or the
+  subject themselves if 18+.
+- `person` rows are never deleted or truncated; archive them.
+- `access_log` and `audit_event` are append-only (no update, delete or truncate).
 - AI-generated rows must point to an `approved` prompt version.
 - A Forge tier cannot be granted without evidence.
 
-Not built yet: row-level security from `access_rule`, importers, the consent reset at graduation.
+Not built yet: database roles and row-level security from `access_rule` (so today any direct
+connection can read tables without calling the gate), a rule limiting who may insert sample rows,
+importers, and the consent reset at graduation.
 
 ## Run it locally (Omarchy)
 
@@ -51,6 +58,9 @@ Environment=POSTGRES_HOST_AUTH_METHOD=trust
 [Install]
 WantedBy=default.target
 ```
+
+Trust auth gives any local user full access. Replace it with real roles and passwords before
+any real data.
 
 ```bash
 systemctl --user daemon-reload && systemctl --user start salty-db
