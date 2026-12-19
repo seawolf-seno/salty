@@ -4,7 +4,9 @@ Fizzy: PacOS board, card #76.
 
 Shared context: `~/pacifica/CLAUDE.md` (read it first). This repo's one job: be the school record
 (PostgreSQL schema, migrations, fictional fixtures) with the consent gate and its guards in the
-database. Roles and row-level security are not built yet, so pacifica-tools must call the gate.
+database. Roles and row-level security (0004, on branch `overnight/2026-12-18-05-salty-roles-rls`
+until merged) enforce the gate for the three tools roles; superusers and the owner bypass RLS, so
+pacifica-tools must connect as a tools login role and `set local salty.person_id` per transaction.
 
 ## Rules
 
@@ -29,3 +31,9 @@ database. Roles and row-level security are not built yet, so pacifica-tools must
 - 2026-12-18 (later): `scripts/import_objectives.py` + `make import-drafts`: OmaMastery plan.toml →
   objective (upsert). All 69 draft objectives import cleanly into a throwaway DB; salty_dev keeps the
   placeholders until Seno approves the drafts.
+- 2026-12-18 (night, branch overnight/2026-12-18-05-salty-roles-rls, not merged): migration 0004 adds
+  roles (salty_owner, salty_tools_teacher, salty_tools_student, salty_agent; all NOLOGIN),
+  current_person_id(), RLS on every table with consent_allows in the policies, owner-only guards on
+  pilot_setting, platform_flag and sample people, practice_answer(), start/finish_agent_run.
+  tests/rls.sql: 92 checks; all 50 earlier checks still pass. Fictional data, throwaway DB only;
+  salty_dev not migrated. Next: pacifica-tools connects as tools login roles (NIGHT_REPORT.md).
