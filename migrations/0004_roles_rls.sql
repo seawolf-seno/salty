@@ -128,20 +128,56 @@ language sql stable security definer set search_path = public, pg_temp as $$
 $$;
 
 -- p is a parent or guardian (with record access) of a student the caller teaches.
-create function parent_of_taught_student(p uuid) returns boolean
+-- p_ai_only: count only students who allow ai_processing (agent callers).
+create function parent_of_taught_student(p uuid, p_ai_only boolean) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select exists (
     select 1 from household_member g
     join household_member s on s.household_id = g.household_id and s.relationship = 'student'
     where g.person_id = p and g.relationship in ('parent', 'guardian') and g.can_view_student_records
-      and teaches_student(s.person_id))
+      and teaches_student(s.person_id)
+      and (not p_ai_only or consent_allows(s.person_id, 'ai_processing')))
 $$;
 
-create function household_of_taught_student(p_household uuid) returns boolean
+create function household_of_taught_student(p_household uuid, p_ai_only boolean) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select exists (select 1 from household_member
-                 where household_id = p_household and relationship = 'student' and teaches_student(person_id))
+                 where household_id = p_household and relationship = 'student' and teaches_student(person_id)
+                   and (not p_ai_only or consent_allows(person_id, 'ai_processing')))
 $$;
+
+-- ---------------------------------------------------------------- run log for every caller
+-- pacifica-tools logs every call (students' and refused ones too) to agent_run, outside the work
+-- transaction so the log survives a rollback. These two functions are the only way a tools role
+-- writes the log; acting_for_person_id is always current_person_id(), never an argument.
+create function start_agent_run(p_agent text, p_caller_role text, p_model text, p_tool text, p_purpose text)
+returns uuid language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare v_id uuid;
+begin
+  if current_person_id() is null then
+    raise exception 'start_agent_run: set local salty.person_id first';
+  end if;
+  if p_caller_role !~ '^(teacher|student|agent:[a-z][a-z0-9_-]{0,31})$' then
+    raise exception 'start_agent_run: caller_role must be teacher, student or agent:<name>';
+  end if;
+  insert into agent_run (agent, caller_role, model, tool, purpose, acting_for_person_id)
+  values (p_agent, p_caller_role, p_model, p_tool, p_purpose, current_person_id())
+  returning id into v_id;
+  return v_id;
+end $$;
+
+-- Only the caller's own, unfinished run. purpose may be refined once (tools whose purpose depends on input).
+create function finish_agent_run(p_run uuid, p_ok boolean, p_summary text, p_purpose text default null)
+returns void language plpgsql volatile security definer set search_path = public, pg_temp as $$
+begin
+  update agent_run set finished_at = case when p_ok is null then finished_at else now() end,
+                       ok = coalesce(p_ok, ok), summary = coalesce(p_summary, summary),
+                       purpose = coalesce(p_purpose, purpose)
+  where id = p_run and acting_for_person_id = current_person_id() and finished_at is null;
+  if not found then
+    raise exception 'finish_agent_run: no unfinished run % for this caller', p_run;
+  end if;
+end $$;
 
 create function objective_course(p_objective uuid) returns uuid
 language sql stable security definer set search_path = public, pg_temp as
@@ -247,8 +283,9 @@ grant execute on function
   current_person_id(), pilot_is_open(), consent_allows(uuid, text), flag_enabled(text), is_staff(uuid),
   in_record(uuid), teaches_section(uuid), teaches_course(uuid), teaches_student(uuid),
   teaches_student_in_course(uuid, uuid), attends_section(uuid), attends_course(uuid), is_classmate(uuid),
-  teaches_me(uuid), parent_of_taught_student(uuid), household_of_taught_student(uuid),
-  objective_course(uuid), item_course(uuid), is_project_member(uuid)
+  teaches_me(uuid), parent_of_taught_student(uuid, boolean), household_of_taught_student(uuid, boolean),
+  objective_course(uuid), item_course(uuid), is_project_member(uuid),
+  start_agent_run(text, text, text, text, text), finish_agent_run(uuid, boolean, text, text)
   to salty_tools_teacher, salty_tools_student, salty_agent;
 grant execute on function practice_answer(uuid) to salty_tools_student;
 
@@ -287,21 +324,29 @@ grant select on person to salty_tools_teacher;
 grant select (id, legal_first_name, preferred_name, last_name) on person to salty_tools_student, salty_agent;
 create policy person_teacher on person for select to salty_tools_teacher using (
   is_staff(current_person_id()) and in_record(id)
-  and (id = current_person_id() or is_staff(id) or teaches_student(id) or parent_of_taught_student(id)));
+  and (id = current_person_id() or is_staff(id) or teaches_student(id) or parent_of_taught_student(id, false)));
 create policy person_student on person for select to salty_tools_student using (
   in_record(id) and (id = current_person_id() or is_classmate(id) or teaches_me(id)));
 create policy person_agent on person for select to salty_agent using (
   is_staff(current_person_id()) and in_record(id)
-  and (id = current_person_id() or is_staff(id) or (teaches_student(id) and consent_allows(id, 'ai_processing'))));
+  and (id = current_person_id() or is_staff(id) or (teaches_student(id) and consent_allows(id, 'ai_processing'))
+       or parent_of_taught_student(id, true)));
 
--- STRICT: agents and students get no household rows; teachers see only the student and the
--- parents/guardians, not siblings.
-grant select on household, household_member to salty_tools_teacher;
+-- Students get no household rows. Teachers see the student and the parents/guardians, not
+-- siblings. Agents see the same rows (draft_family_update greets parents by first name) but only
+-- for students who allow ai_processing, and the person policy above gives agents names only.
+grant select on household, household_member to salty_tools_teacher, salty_agent;
 create policy household_teacher on household for select to salty_tools_teacher
-  using (household_of_taught_student(id));
+  using (household_of_taught_student(id, false));
+create policy household_agent on household for select to salty_agent
+  using (household_of_taught_student(id, true));
 create policy household_member_teacher on household_member for select to salty_tools_teacher
-  using (household_of_taught_student(household_id)
+  using (household_of_taught_student(household_id, false)
          and (teaches_student(person_id) or (relationship in ('parent', 'guardian') and in_record(person_id))));
+create policy household_member_agent on household_member for select to salty_agent
+  using (household_of_taught_student(household_id, true)
+         and ((teaches_student(person_id) and consent_allows(person_id, 'ai_processing'))
+              or (relationship in ('parent', 'guardian') and in_record(person_id))));
 
 -- ======================================================= consent_grant
 -- STRICT: agents read no consent rows; they call consent_allows().

@@ -341,6 +341,31 @@ select pg_temp.refuses_as('salty_agent', :'casey', 'select count(*) from consent
   'agent cannot read consent rows');
 select pg_temp.refuses_as('salty_agent', :'casey', 'select primary_email from person',
   'agent cannot read contact details');
+select pg_temp.check(pg_temp.as_num('salty_agent', :'casey',
+  format('select count(*) from person where id = %L', '9a000000-0000-4000-8000-000000000004')) = 1
+  and pg_temp.as_num('salty_agent', :'casey',
+  format('select count(*) from person where id = %L', '9a000000-0000-4000-8000-000000000005')) = 0,
+  'agent reads a parent''s name only when the student allows ai_processing (Lucia yes, Chidi no)');
+
+-- ---------------------------------------------------------------- the run log works for every role
+select pg_temp.check(pg_temp.as_num('salty_tools_student', :'mateo', $$select count(*) from (select
+  finish_agent_run(start_agent_run('student:pacos', 'student', 'deterministic', 'get_my_unlocks', 'mastery'), true, 'ok')) x$$) = 1,
+  'student tools can start and finish their own run log');
+select pg_temp.check((select acting_for_person_id from agent_run where tool = 'get_my_unlocks') = :'mateo'
+                     and (select finished_at is not null and ok from agent_run where tool = 'get_my_unlocks'),
+  'the run is stamped with the caller''s person id and finished');
+select pg_temp.refuses_as('salty_tools_student', :'ben',
+  $$select finish_agent_run((select id from agent_run limit 1), false, 'tamper')$$,
+  'a student cannot read agent_run to find a run id');
+select pg_temp.refuses_as('salty_tools_teacher', :'dana',
+  format($$select finish_agent_run(%L, false, 'tamper')$$, (select id from agent_run where tool = 'get_my_unlocks')),
+  'a caller cannot finish someone else''s run');
+select pg_temp.refuses_as('salty_agent', null,
+  $$select start_agent_run('mastery', 'agent:mastery', 'cloud:x', 't', 'mastery')$$,
+  'no person id: the run log refuses');
+select pg_temp.refuses_as('salty_agent', :'casey',
+  $$select start_agent_run('mastery', 'superuser', 'cloud:x', 't', 'mastery')$$,
+  'the run log refuses an unknown caller role');
 
 -- ---------------------------------------------------------------- only the owner opens the pilot or flips AI
 select pg_temp.refuses_as('salty_tools_teacher', :'casey', 'update pilot_setting set leadership_opened_at = now()',
