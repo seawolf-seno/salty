@@ -109,6 +109,10 @@ select pg_temp.check(pg_temp.as_num('salty_tools_teacher', null, 'select count(*
   'no person id: a teacher role sees nothing');
 select pg_temp.refuses_as('salty_tools_student', 'not-a-uuid', 'select count(*) from mastery_check',
   'a malformed person id is an error, not a wildcard');
+select pg_temp.check(pg_temp.as_num('salty_tools_student', null, format(
+  'select count(*) filter (where is_active_student(id)) from (values (%L::uuid), (%L::uuid), (%L::uuid)) v(id)',
+  :'mateo', :'amara', :'casey')) = 1,
+  'is_active_student() works before a person id is set (Mateo yes; applicant Amara and staff Casey no)');
 
 -- ---------------------------------------------------------------- student A cannot read student B
 select pg_temp.check(pg_temp.as_num('salty_tools_student', :'mateo', 'select count(*) from mastery_check') = 4,

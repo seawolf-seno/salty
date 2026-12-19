@@ -34,6 +34,6 @@ pacifica-tools must connect as a tools login role and `set local salty.person_id
 - 2026-12-18 (night, branch overnight/2026-12-18-05-salty-roles-rls, not merged): migration 0004 adds
   roles (salty_owner, salty_tools_teacher, salty_tools_student, salty_agent; all NOLOGIN),
   current_person_id(), RLS on every table with consent_allows in the policies, owner-only guards on
-  pilot_setting, platform_flag and sample people, practice_answer(), start/finish_agent_run.
-  tests/rls.sql: 92 checks; all 50 earlier checks still pass. Fictional data, throwaway DB only;
+  pilot_setting, platform_flag and sample people, practice_answer(), start/finish_agent_run,
+  is_active_student(). tests/rls.sql: 93 checks; all 50 earlier checks still pass. Fictional data, throwaway DB only;
   salty_dev not migrated. Next: pacifica-tools connects as tools login roles (NIGHT_REPORT.md).

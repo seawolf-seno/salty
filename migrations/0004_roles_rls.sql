@@ -45,6 +45,19 @@ alter function consent_allows(uuid, text) security definer set search_path = pub
 alter function flag_enabled(text) security definer set search_path = public, pg_temp;
 alter function is_staff(uuid) security definer set search_path = public, pg_temp;
 
+-- Startup check for student callers (pacifica-tools verifyCaller), the student twin of is_staff():
+-- in the record, and an active student role or an active roster row.
+create function is_active_student(p uuid) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select exists (
+    select 1 from person pr where pr.id = p and pr.archived_at is null and (pr.is_sample or pilot_is_open()) and (
+      exists (select 1 from role_assignment where person_id = pr.id and role = 'student'
+                and starts_on <= current_date and (ends_on is null or ends_on >= current_date))
+      or exists (select 1 from section_roster r join section s on s.id = r.section_id
+                  where r.student_person_id = pr.id and s.archived_at is null
+                    and (r.dropped_on is null or r.dropped_on > current_date))))
+$$;
+
 -- ======================================================= scope helpers (used by policies)
 -- "Active" roster row: not dropped, or dropped in the future. added_on is not checked, because
 -- spring 2027 rosters are entered before the term starts.
@@ -281,6 +294,7 @@ alter default privileges for role salty_owner in schema public revoke all on tab
 -- Helpers the policies call run with the caller's privileges, so callers need EXECUTE.
 grant execute on function
   current_person_id(), pilot_is_open(), consent_allows(uuid, text), flag_enabled(text), is_staff(uuid),
+  is_active_student(uuid),
   in_record(uuid), teaches_section(uuid), teaches_course(uuid), teaches_student(uuid),
   teaches_student_in_course(uuid, uuid), attends_section(uuid), attends_course(uuid), is_classmate(uuid),
   teaches_me(uuid), parent_of_taught_student(uuid, boolean), household_of_taught_student(uuid, boolean),
