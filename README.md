@@ -18,12 +18,15 @@ invented (`is_sample = true`). Real records never go in git.
 | `migrations/0002_v0_2_mastery_body_agents.sql` | v0.2: objectives, in-person mastery checks, practice, the Body (moments, gifts, service, reflection), Frontier projects, agent runs and approvals, evidence; StudentOS additions (`locker_ref`, `section_mode`, `ai_level`, `student_ai_enabled` flag, off) |
 | `migrations/0003_approval_owner.sql` | Approval items and agent runs record whose they are; only the owner decides |
 | `migrations/0004_roles_rls.sql` | Database roles, `current_person_id()`, row-level security on every table, owner-only guards |
+| `migrations/0007_school_calendar.sql` | One school calendar: A/B weekdays on `school_year`, bells (`school_block`), days off, Friday letters, `school_day(d)`, `teaching_week` |
 | `fixtures/01_people_classes.sql` | Six fictional students, their families, two staff, five spring 2027 courses, mixed consent |
 | `fixtures/02_mastery_body.sql` | 30 placeholder objectives, mastery checks, practice, 10 moments, service, modes, AI level 0 for everyone |
 | `tests/consent_gate.sql` | Consent gate and guard tests (28 checks) |
 | `tests/v02_mastery_studentos.sql` | Mastery, AI ladder, Locker pointer, mode and approval rules (22 checks) |
 | `tests/approval_owner.sql` | Approval items need an owner; only the owner decides (3 checks) |
 | `tests/rls.sql` | Roles and row-level security, run as each role with a person id |
+| `tests/calendar.sql`, `tests/import_calendar.sh` | School calendar and its importer, against the fictional `tests/data/schedule.toml` |
+| `scripts/import_calendar.py` | Loads OmaMastery's `schedule.toml` (first/last day, A/B days, bells, Friday letters, days off); `make import-calendar` |
 | `scripts/import_objectives.py` | Loads OmaMastery `plan.toml` course maps into `objective` (upsert by course + code); `make import-drafts` loads the spring 2027 maps |
 | `scripts/migrate.sh` | Applies numbered migrations once each, tracked in `schema_migrations` |
 
@@ -77,6 +80,20 @@ the only way a tools role writes `agent_run`. Only `salty_owner` may change `pil
 `platform_flag` or add sample people (grants plus triggers). Superusers and the table owner bypass
 RLS, so tools must never connect as either. New migrations should run `set local role salty_owner`
 after any statement that needs a superuser, so new objects belong to `salty_owner`.
+
+## The school calendar (0007)
+
+One calendar for every block (decided 2026-12-20). OmaMastery builds `schedule.toml` from Blackbaud,
+Canvas and Google Calendar; `make import-calendar` loads it (default `~/Classes/schedule.toml`,
+override with `CALENDAR=...`). A re-import replaces that year's bells, days off and Friday letters
+in one transaction, so running it twice changes nothing. pacifica-tools and agents read Salty's copy:
+
+```sql
+select * from school_day('2027-01-08');   -- day, school_year_id, meets, letter (A/B), off_label
+select week_of, school_days, monday_meets from teaching_week;   -- Monday-dated weeks with school
+```
+
+Every tools role reads the calendar; only `salty_owner` writes it.
 
 ## Run it locally (Omarchy)
 
