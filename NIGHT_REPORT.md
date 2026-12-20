@@ -1,180 +1,89 @@
-# Night report: 05-salty-roles-rls (2026-12-18)
+# Night report: 09-salty-rls-followups (day queue, 2026-12-20)
 
-Branch `overnight/2026-12-18-05-salty-roles-rls`. Not pushed, not merged, not deployed. Fictional
-data only. `salty_dev` was not touched; every run used `make test`'s throwaway database.
+Branch `overnight/2026-12-20-09-salty-rls-followups`, from salty `main` (bc8dc6c). Not pushed, not merged.
+Fictional data only. `salty_dev` was not touched (no migrate, seed, reset or import).
 
 ## What I did
 
-1. **`migrations/0004_roles_rls.sql`** (0001–0003 not edited):
-   - **Roles.** `salty_owner`, `salty_tools_teacher`, `salty_tools_student`, `salty_agent`, all NOLOGIN
-     group roles, created only if missing (roles are cluster-wide). No login roles or passwords were
-     created; that is a secrets step for a human (see below).
-   - **Ownership.** Every table, view, function and enum in `public` and `restricted` now belongs to
-     `salty_owner`, plus the `restricted` schema. Extension objects (pgcrypto) are left alone.
-   - **PUBLIC revoked.** All table privileges, EXECUTE on every Salty function, and USAGE on schema
-     `public` are revoked from PUBLIC. The three tools roles get USAGE on `public` and nothing in
-     `restricted`. Default privileges for `salty_owner` revoke function EXECUTE and table access from
-     PUBLIC for future objects.
-   - **Session identity.** `current_person_id()` reads `salty.person_id`. Unset or empty returns null,
-     and every policy then returns nothing. A malformed id raises an error.
-   - **The gate sees everything.** `consent_allows`, `pilot_is_open`, `flag_enabled` and `is_staff` are
-     now SECURITY DEFINER (with a fixed search_path), so RLS can never hide a newer denial from the gate.
-   - **RLS on every table** in `public` and `restricted`. A table with no policy for a role returns
-     nothing to that role. Policies follow the records table in next-72h.md. Each per-student read
-     calls `consent_allows(subject, purpose)` inside the policy:
-     | Records | Purpose checked |
-     |---|---|
-     | `mastery_check`, `current_mastery`, `practice_attempt`, `ai_level` | `mastery` |
-     | `moment`, `observation`, `gift_observation`, `service_commitment` | `moments` |
-     | `locker_ref`, `reflection` | `locker_sync` |
-     | anything read by `salty_agent` about a student | the above **and** `ai_processing` |
-     | `person`, `section_roster`, `consent_grant`, households | the pilot half of the gate (`in_record`): a real person is invisible while the pilot is closed |
-   - **Student:** only rows where they are the subject. Moments only with `visible_to_student`.
-     Observations only with `visibility = 'student'`. Gifts only once affirmed. Names only
-     (column privilege) for self, classmates and their section teachers. No `answer_key` column
-     (column privilege). `practice_answer(item)` returns the key only after their own attempt.
-     Updating attempts is limited to `attempted_at` and `correct`.
-   - **Teacher:** students on active rosters of sections where `section.teacher_person_id` is the
-     caller (and the caller is staff). Course records (mastery, practice, AI level) only in the course
-     where they teach that student. Writes only as themselves: `checked_by`, `author_person_id`,
-     `observer_person_id` and `set_by` must equal the caller. Approval items and agent runs are the
-     caller's own only.
-   - **Agent:** same scope as the teacher it acts for, plus `ai_processing`. No grant on
-     `mastery_check` insert. Cannot author moments, decide approvals or read consent rows or contact
-     details. Can queue `approval_item` rows (pending only, owned by its teacher), propose gifts
-     (`proposed_by = 'body_agent'`, unaffirmed) and schedule practice.
-   - **Owner only:** no tools role is granted writes on `pilot_setting` or `platform_flag`, or insert on
-     `person`. Triggers (`require_salty_owner`, `require_owner_for_sample`) also refuse non-owners even
-     if a stray grant and policy are added later. The tests prove this.
-   - **Added for pacifica-tools** (from reading its code, without editing it):
-     `start_agent_run(...)` and `finish_agent_run(...)` (SECURITY DEFINER; write only the caller's own
-     run, stamped with `current_person_id()`), and `is_active_student(uuid)` (the student twin of
-     `is_staff`, for its startup check).
-   - Views `current_mastery` and `current_section_mode` are now `security_invoker`, so RLS applies
-     through them. Without this they would have bypassed RLS.
-2. **`tests/rls.sql`**: 93 checks. Each check switches to a role with `set local role` and
-   `salty.person_id`, the same way pacifica-tools will.
-3. README (new "Roles and row-level security" section; trust-auth warning) and CLAUDE.md (header and status log).
+One migration, `migrations/0006_rls_followups.sql`, and one test file, `tests/rls_followups.sql`
+(49 checks, one `-- @item N` section per review item). 0001–0005 are unchanged.
 
-Commits: `cb6c0bb`, `7c1c12c`, `631845f`, `200dd8e`, plus this report.
+| # | Item | What 0006 does | Tests (notice prefix) |
+|---|---|---|---|
+| 1 | approval_item | `approval_teacher` (FOR ALL) split into read / insert / update. Teacher insert requires `status = 'pending'`. New trigger `approval_item_decided_frozen` (`freeze_decided_approval()`): a row whose old status is not pending can be updated or deleted only by `salty_owner`. | `f1`: pre-approved insert refused; pending insert ok; owner still decides; decided item can't be edited or reopened; salty_owner can correct it |
+| 2 | agent_run | Revoked INSERT/UPDATE/DELETE from teacher tools and agents; `run_staff` replaced by a SELECT-only policy. `start_agent_run`/`finish_agent_run` (security definer, owner) still write. | `f2`: direct insert refused (teacher, agent); direct update refused (agent, teacher); own runs still readable; finish still works |
+| 3 | project | Revoked table-wide UPDATE from students; granted `update (name, repo_url, beneficiary, status)`. The member-only policy from 0004 still applies. | `f3`: the four columns update; `is_salty_feature`, `archived_at`, `kind`/`required_objective_ids`, `section_id` refused |
+| 4 | gift_observation | Check `gift_affirmed_together`: `affirmed_at` and `affirmed_by` both null or both set. `gift_student` now also requires `affirmed_by is not null`. | `f4`: each half alone refused; with the check lifted inside the test, the policy alone hides an affirmed_at-only gift; the affirmed fixture gift still shows |
+| 5 | measure | Agents lose UPDATE/DELETE. New column `measure.recorded_by_run` (FK agent_run). `measure_staff` split: read as before; teacher insert/update need a section they teach; agent insert needs a taught section, or `section_id is null` with `is_open_run(recorded_by_run, 'evidence')`. | `f5`: agent update refused; agent section insert ok; school-wide refused for teacher tools, for an agent with no run, with a mastery run, with another person's evidence run, with a finished evidence run; allowed with an open evidence run and for salty_owner; teacher still corrects own-section measure |
+| 6 | approval_item about a person (agents) | `approval_agent` split into read / insert. Insert needs `about_person_id is null or (teaches_student(about_person_id) and consent_ok(about_person_id, 'ai_processing'))`, plus pending as before. | `f6`: refused for Iris (denied), Ben (revoked), Amara (not taught); allowed for Mateo and for no one |
+| 7 | household / person | `household_member_teacher` and `household_member_agent`: parent/guardian rows now also need `can_view_student_records`, the same rule `parent_of_taught_student()` uses for `person`. | `f7`: with Lucia's record access turned off in the test, she is gone from both person and household_member (teacher and agent); parent counts match between the two tables for teacher and agent |
+| 8 | catalog | Re-ran 0004's sweep: every function in `public`/`restricted` owned by `salty_owner`, EXECUTE revoked from PUBLIC. It found one: `objective_levels_ok(jsonb)` (0005, owned by the migration user, PUBLIC execute). Granted it to `salty_tools_teacher`, because a CHECK constraint runs its function as the writing role. | `f8`: RLS on every table in public (lists any missing); salty_owner owns every table/view (lists others); no PUBLIC-executable function in public/restricted (lists them); salty_owner owns every function; teacher tools can still insert an objective with `levels` |
 
-## How I checked it
+### How the evidence agent path is told apart (item 5)
 
-`make test` (fresh throwaway database: migrate 0001–0004, load both fixtures, run every test). Last run:
+The database can see only the role and the run log. A school-wide measure from a tools role needs
+the `salty_agent` role (teacher and student policies require a section) and `recorded_by_run` set
+to an **unfinished** `agent_run` of the same caller (`acting_for_person_id = salty.person_id`) with
+`agent = 'evidence'` and `caller_role = 'agent:evidence'`, which only `start_agent_run` can create.
+Limit: the agent name is declared by pacifica-tools, not proven; any salty_agent session could
+start a run called evidence. A dedicated database role for the Evidence agent would make it
+unforgeable (question 2).
+
+## Proof that each test fails before 0006
+
+Scratch scripts in `.night/` (untracked): `before_db.sh` builds a throwaway database with
+migrations up to a cutoff plus fixtures; `prove_items.sh` runs the test header + one item section
++ rollback. Results:
 
 ```
-PASS tests/approval_owner.sql          3 checks
-PASS tests/consent_gate.sql           28 checks
-PASS tests/rls.sql                    93 checks
-PASS tests/v02_mastery_studentos.sql  22 checks
-PASS tests/import_objectives.sh        4 checks
+== before (0001-0005)
+item 1: FAIL -> FAILED: f1 teacher tools cannot insert an approval item that is already approved (statement succeeded)
+item 2: FAIL -> FAILED: f2 teacher tools cannot insert a run directly (statement succeeded)
+item 3: FAIL -> FAILED: f3 a student cannot mark their project a Salty feature (statement succeeded)
+item 4: FAIL -> FAILED: f4 affirmed_by without affirmed_at is refused (statement succeeded)
+item 5: FAIL -> FAILED: f5 an agent cannot update a measure (statement succeeded)
+item 6: FAIL -> FAILED: f6 an agent cannot draft about a taught student who denied ai_processing (Iris) (statement succeeded)
+item 7: FAIL -> FAILED: f7 teacher does not see that parent in household_member either
+item 8: FAIL -> FAILED: f8 no function in public or restricted is executable by PUBLIC: objective_levels_ok(jsonb)
+== after (0001-0006)
+item 1..8: PASS
 ```
 
-All 50 earlier checks (28 + 22) pass unchanged. The checks the task asked for are in `tests/rls.sql`:
-- Student A cannot read student B: mastery, current_mastery, practice, Locker pointers, reflections,
-  AI level, consent and moments. Mateo sees 3 people (himself, Ben, Casey), never Iris.
-- A teacher cannot read a student outside their sections. Dana has no sections and sees nothing.
-  Given one ACS section with Iris, Dana sees Iris's ACS check but not her AP CSP check, and never
-  sees Mateo or Ben.
-- The agent cannot write `mastery_check`. It reads only Mateo (Iris denied ai_processing; Ben's
-  grant was revoked).
-- No role but the owner can open the pilot or turn on `student_ai_enabled`. This holds for all three
-  tools roles, and still holds after a stray grant and an open policy are added. `salty_owner` can
-  flip the flag back and forth.
-- With the pilot closed, a non-sample person returns nothing for teacher or student (contract test 4).
-  This holds even with consent and a roster row.
+The item 4 student-policy check alone also fails before and passes after. Both throwaway databases
+were dropped.
 
-A real gap the tests caught: at first, a non-sample student could still see classmates' and
-teachers' names while the pilot was closed. Fixed: student-side helpers now require the caller
-to be in the record too.
+## Commands run
 
-## Ambiguities: where I picked the stricter reading
+- `make test` before any change: all 6 suites PASS.
+- `.night/before_db.sh` (0005 and 0006 cutoffs) + `.night/prove_items.sh`: results above.
+- `make test` after: PASS approval_owner, consent_gate, five_levels, rls_followups (49 checks),
+  rls, v02_mastery_studentos, import_objectives.sh. 216 `ok:` lines in total.
 
-1. Course-scoped records (mastery, practice, AI level) are visible only to the teacher who teaches
-   that student **in that course**, not to every teacher of the student.
-2. Agents need `ai_processing` consent on top of the table's purpose, because an agent sends what it
-   reads to a model.
-3. Rows with no purpose of their own (person, roster, consent rows, households) get only the pilot
-   half of the gate, not a purpose. Otherwise rosters would vanish for students without a
-   particular consent.
-4. `service_commitment` uses the `moments` purpose (the Body); there is no service-specific purpose.
-5. Student-visible observations: only `visibility = 'student'` (`family` is not treated as visible to the student).
-6. Students see only practice items with `reviewed_by` set (agent-made items need a human review first).
-7. No update or delete of `mastery_check` for any tools role; a check is an event.
-8. Students insert and update their Locker pointers but cannot delete them. They update projects
-   they belong to but cannot create projects or change members.
-9. Agents read objectives but don't write them. They read no consent rows (they call `consent_allows`).
-10. Students can see their section teachers' names. The contract says "classmates' names only";
-    I read that as protecting students and allowed teacher names because `get_my_today` needs them.
-11. A student's own rows also need consent (e.g. no `mastery` consent means the student sees no
-    levels of their own; the gateway then reads AI level 0). This is the "applies for both" reading.
-12. Tables not in the contract's records table get no grant at all: grades, enrollment, tiers,
-    v0.1 formation, admissions, aid, alumni, governance, `restricted.*` and `audit_event`. Tools can
-    *append* to `access_log` as themselves but cannot read it.
+## Not done, and why
 
-One place I chose **less** strict, to match pacifica-tools' privacy-reviewed design: agents can read
-parents' **first names** and household language (for `draft_family_update`) for students who allow
-ai_processing. They still get no email or phone.
-
-## What pacifica-tools must change to adopt the roles (follow-up task; I did not edit that repo)
-
-Today it connects as the superuser (`DATABASE_URL=postgres://localhost/salty_dev`), which bypasses all of this.
-
-1. **One login role per caller type**, each a member of exactly one group role:
-   `pacifica_teacher` → `salty_tools_teacher`, `pacifica_student` → `salty_tools_student`,
-   `pacifica_agent` → `salty_agent`. A human creates them with passwords from `pass`, for example
-   `create role pacifica_teacher login password '…' in role salty_tools_teacher;`. They must not be
-   superuser, must not own tables, must not have BYPASSRLS. Pick the URL by `caller.role` in
-   `src/db.ts` (`makePool`), e.g. `SALTY_URL_TEACHER` / `SALTY_URL_STUDENT` / `SALTY_URL_AGENT`.
-2. **Set the person id in every transaction**, right after `begin` in `src/tool.ts` `callTool`:
-   `select set_config('salty.person_id', $1, true)` with `caller.personId`. Use `set_config(..., true)`
-   because `set local` cannot take a bind parameter. Never set it at session level on a pooled
-   connection.
-3. **agent_run logging** (`src/tool.ts` lines ~74–81 and ~102) currently runs on the pool outside a
-   transaction. Students have no `agent_run` grant, and agents and teachers would fail the
-   `acting_for_person_id = current_person_id()` check. Replace these with short transactions
-   (`begin; select set_config('salty.person_id', $1, true); select start_agent_run(agent, caller_role, model, tool, purpose); commit;`),
-   then `finish_agent_run(run_id, ok, summary)` the same way. Refine the purpose with
-   `finish_agent_run(run_id, null, null, purpose)`.
-4. **`log_practice_attempt`** (`src/tools/student.ts` ~190) selects `i.answer_key` as the student.
-   That column is now refused. Instead: record the attempt (`attempted_at = now()`) first, then
-   `select practice_answer($1)`, compare, and `update practice_attempt set correct = …`. All of this
-   stays in the same transaction.
-5. **`verifyCaller`** (`src/gate.ts` ~76) reads `person`, `role_assignment` and `section_roster`
-   with no person id set. Use `select is_active_student($1)` for students (`is_staff` already works).
-6. **Test setup** (`test/globalSetup.ts`, `test/helpers.ts`): create the three login roles in the
-   test cluster (no password needed under local trust), and run tools as them, not as the admin
-   connection. Keep using the admin connection only for fixtures and setup.
-7. **Expect fewer rows, not errors**, where RLS filters (e.g. a student outside the teacher's sections
-   now simply isn't there). The tool-level checks (`teaches`, `allowedFor`) can stay as a second layer
-   and for clear refusal messages. RLS is the floor; tools may be stricter (e.g. its
-   `requireAiConsent` for cloud models on the teacher role).
-8. Students see only reviewed practice items. Agent-made items need `reviewed_by` before
-   `get_my_today` shows them.
-
-## Not done
-
-- `salty_dev` not migrated (night rule: throwaway databases only). Run `make migrate` after review.
-  The migration only adds things, and it ran cleanly on a fresh database with fixtures loaded
-  after it. It has not been run against a database that already holds rows.
-- No login roles or passwords created (secrets).
-- `access_rule` (v0.1 table) is not used; the policies are code. It could be dropped or turned into
-  documentation later.
-- pacifica-tools not changed (as instructed).
-- Workspace `docs/log.md` and `docs/repos.md` not updated: they live outside this worktree.
-- The README now says new migrations should `set local role salty_owner` so new objects belong to
-  the owner. 0004 itself runs as the superuser and then transfers ownership.
+- **No separate AI role for approvals** (`salty_tools_teacher_ai`): the task said not to build it.
+  A model session working through teacher tools can still *decide* the teacher's own pending
+  items, because the database can't tell a model session from the teacher (question 1).
+- **Teacher approval items about a person** are not limited to their own students; item 6 asked
+  for agents only (question 3).
+- **No event trigger** to enable RLS and set the owner on new tables automatically. The f8 checks
+  will fail `make test` if 0007/0008 (or later) add a table without RLS, owned by someone other
+  than salty_owner, or a function executable by PUBLIC; that is the guard. Note for 0007/0008:
+  migrations run as the migration user, so a new function there will be PUBLIC-executable and
+  owned by that user unless the migration revokes and re-owns it.
+- **pacifica-tools** is not changed (other repo). It does not write agent_run directly or update
+  measures as an agent, as far as I read `src/tools/teacher.ts` (log_measure inserts a section
+  measure), so nothing there should break. A school-wide evidence tool would need to pass
+  `recorded_by_run`.
 
 ## Questions for Seno
 
-1. **Teacher role + Claude Code = cloud model.** RLS does not require `ai_processing` for
-   `salty_tools_teacher`, because deterministic teacher clients (an OmaMastery teacher view) should
-   not need it. pacifica-tools still requires it when the model is cloud. Should Claude Code sessions
-   connect as `salty_agent` instead, or as a fourth role (`salty_tools_teacher_ai`), so the database
-   enforces that too? I'd lean towards a fourth role.
-2. Is `moments` the right consent purpose for service commitments, or should there be a `service` purpose?
-3. Should students see their own records when the matching consent is missing (ambiguity 11), or is
-   their own data always theirs to see?
-4. Should students see observations marked `family` as well as `student`?
-5. Agents reading parents' first names for family-update drafts: OK, or should drafts say
-   "Dear family" and agents read no parent rows at all?
+1. Should approvals be decided only from a session the model can't drive (a separate
+   `salty_tools_teacher_ai` role for model sessions, without UPDATE on approval_item), or is the
+   teacher-tools approval flow trusted as is?
+2. Evidence agent: is "salty_agent + an open evidence run" enough, or do you want a dedicated
+   `salty_evidence_agent` database role (its own login) for school-wide measures?
+3. Should a teacher's own approval items about a person also require that they teach that
+   person (agents now must)?
+4. Should students also lose the ability to change `status` freely (any text today), e.g. limit it
+   to a fixed list such as proposed / building / shipped?

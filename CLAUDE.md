@@ -42,3 +42,9 @@ pacifica-tools must connect as a tools login role and `set local salty.person_id
   callers ask consent only through consent_ok() (self or a taught student), consent_allows() is
   owner-only; practice_answer only for reviewed items in the student's course; is_active_student
   for the student role only. Ten smaller review items are open (docs/decisions.md in the workspace).
+- 2026-12-20 (day queue, branch overnight/2026-12-20-09-salty-rls-followups, not merged): migration
+  0006 closes the eight RLS follow-ups from the privacy review (decided approvals frozen, run log
+  only through its functions, four student-editable project columns, gift affirmation, agent
+  measures insert-only with school-wide ones only from an evidence run, agent approvals about a
+  person need ai_processing, household/person parents match, no PUBLIC-executable function).
+  tests/rls_followups.sql: 49 checks; all suites pass on a fresh throwaway DB; salty_dev not migrated.
