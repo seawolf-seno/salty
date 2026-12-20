@@ -18,12 +18,14 @@ invented (`is_sample = true`). Real records never go in git.
 | `migrations/0002_v0_2_mastery_body_agents.sql` | v0.2: objectives, in-person mastery checks, practice, the Body (moments, gifts, service, reflection), Frontier projects, agent runs and approvals, evidence; StudentOS additions (`locker_ref`, `section_mode`, `ai_level`, `student_ai_enabled` flag, off) |
 | `migrations/0003_approval_owner.sql` | Approval items and agent runs record whose they are; only the owner decides |
 | `migrations/0004_roles_rls.sql` | Database roles, `current_person_id()`, row-level security on every table, owner-only guards |
+| `migrations/0006_rls_followups.sql` | Privacy-review follow-ups: decided approvals frozen, run log written only through its functions, students edit four project columns, gift affirmation all-or-nothing, school-wide measures only from the owner or an evidence run, no function executable by PUBLIC |
 | `fixtures/01_people_classes.sql` | Six fictional students, their families, two staff, five spring 2027 courses, mixed consent |
 | `fixtures/02_mastery_body.sql` | 30 placeholder objectives, mastery checks, practice, 10 moments, service, modes, AI level 0 for everyone |
 | `tests/consent_gate.sql` | Consent gate and guard tests (28 checks) |
 | `tests/v02_mastery_studentos.sql` | Mastery, AI ladder, Locker pointer, mode and approval rules (22 checks) |
 | `tests/approval_owner.sql` | Approval items need an owner; only the owner decides (3 checks) |
 | `tests/rls.sql` | Roles and row-level security, run as each role with a person id |
+| `tests/rls_followups.sql` | The eight 0006 follow-ups, one section each, plus a catalog check that every table has RLS and no function is executable by PUBLIC (49 checks) |
 | `scripts/import_objectives.py` | Loads OmaMastery `plan.toml` course maps into `objective` (upsert by course + code); `make import-drafts` loads the spring 2027 maps |
 | `scripts/migrate.sh` | Applies numbered migrations once each, tracked in `schema_migrations` |
 
