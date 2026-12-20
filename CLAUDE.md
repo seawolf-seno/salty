@@ -48,3 +48,9 @@ pacifica-tools must connect as a tools login role and `set local salty.person_id
   measures insert-only with school-wide ones only from an evidence run, agent approvals about a
   person need ai_processing, household/person parents match, no PUBLIC-executable function).
   tests/rls_followups.sql: 49 checks; all suites pass on a fresh throwaway DB; salty_dev not migrated.
+- 2026-12-20 (day task 10, branch overnight/2026-12-20-10-salty-school-calendar, not merged): migration
+  0007 school calendar (A/B weekdays on school_year, school_block, school_day_off, school_friday,
+  school_day(d), teaching_week; read by every tools role, written only by salty_owner) and
+  `scripts/import_calendar.py` + `make import-calendar` for OmaMastery's schedule.toml. Fictional
+  fixture `tests/data/schedule.toml`; tests/calendar.sql + tests/import_calendar.sh pass on a throwaway DB.
+  salty_dev not touched; the real calendar is not imported. Next: pacifica-tools get_class_today / get_my_today.

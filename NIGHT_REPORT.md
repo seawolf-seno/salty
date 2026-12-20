@@ -1,89 +1,95 @@
-# Night report: 09-salty-rls-followups (day queue, 2026-12-20)
+# Night report: 10-salty-school-calendar (2026-12-20, day run)
 
-Branch `overnight/2026-12-20-09-salty-rls-followups`, from salty `main` (bc8dc6c). Not pushed, not merged.
-Fictional data only. `salty_dev` was not touched (no migrate, seed, reset or import).
+Branch `overnight/2026-12-20-10-salty-school-calendar`. Not pushed, not merged, not deployed.
+Fictional data only. `salty_dev` was not touched (no migrate, seed, reset or import targets run);
+every database run was `make test`'s throwaway database, plus one throwaway `salty_night_cal_*`
+database I created and dropped to debug a test. Nothing under `~/Classes` was read. (This replaces
+the 05-salty-roles-rls report, which is in git history at commit 3fffd7b.)
 
 ## What I did
 
-One migration, `migrations/0006_rls_followups.sql`, and one test file, `tests/rls_followups.sql`
-(49 checks, one `-- @item N` section per review item). 0001–0005 are unchanged.
+1. **`migrations/0007_school_calendar.sql`** (0001–0005 not edited; runs as `salty_owner`):
+   - `school_year` already existed (0001, with `starts_on` / `ends_on`), so I reused it instead of
+     making a second table. It gains `a_days` / `b_days` (ISO weekdays, default Mon+Wed / Tue+Thu),
+     a dates check, a check that no weekday is both A and B, and a trigger that refuses
+     overlapping years (so every date belongs to at most one year).
+   - New tables: `school_block` (number, `starts_at`, `ends_at`), `school_day_off` (`starts_on`,
+     `ends_on` inclusive, label), `school_friday` (day, letter A/B, must be a Friday). Column names
+     avoid the SQL keywords `from`, `to`, `start`, `end`. Each table has RLS on, a `ref_read` select
+     policy for all three tools roles (the 0004 pattern for `school_year` and `term`), and no write
+     grants, so only `salty_owner` writes.
+   - `school_day(d date)` returns one row for any date: `day, school_year_id, meets, letter,
+     off_label`. Outside every year: `school_year_id` null, `meets` false. Weekends don't meet.
+     Days off don't meet and carry their label. Mon/Wed A, Tue/Thu B (from the year's
+     `a_days`/`b_days`); a Friday's letter comes from `school_friday`.
+   - `teaching_week` view (security_invoker): Monday-dated weeks of each year with at least one
+     school day, with `school_days` and `monday_meets`. The task's "Mondays that are school days"
+     is `select week_of from teaching_week where monday_meets`. I kept weeks whose Monday is off
+     (a Monday holiday), because they still teach 4 days and `objective.week` is a Monday.
+   - `school_day` is executable by the three tools roles; PUBLIC has no access.
+2. **`scripts/import_calendar.py <schedule.toml> [--dry-run]`**, same style as
+   `import_objectives.py` (tomllib, psql, `DATABASE_URL`). Validates the file (dates, Mon..Fri
+   names, A/B overlap, block times, Friday letters on Fridays and A/B only, off `to` not before
+   `from`, label required), ignores other tables such as `[score_levels]`, and warns about school
+   Fridays with no letter. In one transaction it finds the school year whose dates overlap the
+   file (updates its dates and A/B days) or inserts one labelled like `2026-27`, then deletes and
+   reloads that year's bells, days off and Friday letters. Accepts TOML dates quoted or bare.
+3. **`make import-calendar`** with `CALENDAR ?= $(HOME)/Classes/schedule.toml`. Not run.
+4. **Fictional fixture** `tests/data/schedule.toml`: invented days off (Founders Day, Thanksgiving
+   Break, Winter Break, a Teacher Planning Monday, a mid-March Spring Break, Memorial Day), four
+   bells, alternating Fridays, and a `[score_levels]` table to prove it is ignored.
+5. **Tests**: `tests/calendar.sql` (its own invented 2030-31 year, rolled back) and
+   `tests/import_calendar.sh`. README (what's here, a calendar section) and the CLAUDE.md status
+   log are updated.
 
-| # | Item | What 0006 does | Tests (notice prefix) |
-|---|---|---|---|
-| 1 | approval_item | `approval_teacher` (FOR ALL) split into read / insert / update. Teacher insert requires `status = 'pending'`. New trigger `approval_item_decided_frozen` (`freeze_decided_approval()`): a row whose old status is not pending can be updated or deleted only by `salty_owner`. | `f1`: pre-approved insert refused; pending insert ok; owner still decides; decided item can't be edited or reopened; salty_owner can correct it |
-| 2 | agent_run | Revoked INSERT/UPDATE/DELETE from teacher tools and agents; `run_staff` replaced by a SELECT-only policy. `start_agent_run`/`finish_agent_run` (security definer, owner) still write. | `f2`: direct insert refused (teacher, agent); direct update refused (agent, teacher); own runs still readable; finish still works |
-| 3 | project | Revoked table-wide UPDATE from students; granted `update (name, repo_url, beneficiary, status)`. The member-only policy from 0004 still applies. | `f3`: the four columns update; `is_salty_feature`, `archived_at`, `kind`/`required_objective_ids`, `section_id` refused |
-| 4 | gift_observation | Check `gift_affirmed_together`: `affirmed_at` and `affirmed_by` both null or both set. `gift_student` now also requires `affirmed_by is not null`. | `f4`: each half alone refused; with the check lifted inside the test, the policy alone hides an affirmed_at-only gift; the affirmed fixture gift still shows |
-| 5 | measure | Agents lose UPDATE/DELETE. New column `measure.recorded_by_run` (FK agent_run). `measure_staff` split: read as before; teacher insert/update need a section they teach; agent insert needs a taught section, or `section_id is null` with `is_open_run(recorded_by_run, 'evidence')`. | `f5`: agent update refused; agent section insert ok; school-wide refused for teacher tools, for an agent with no run, with a mastery run, with another person's evidence run, with a finished evidence run; allowed with an open evidence run and for salty_owner; teacher still corrects own-section measure |
-| 6 | approval_item about a person (agents) | `approval_agent` split into read / insert. Insert needs `about_person_id is null or (teaches_student(about_person_id) and consent_ok(about_person_id, 'ai_processing'))`, plus pending as before. | `f6`: refused for Iris (denied), Ben (revoked), Amara (not taught); allowed for Mateo and for no one |
-| 7 | household / person | `household_member_teacher` and `household_member_agent`: parent/guardian rows now also need `can_view_student_records`, the same rule `parent_of_taught_student()` uses for `person`. | `f7`: with Lucia's record access turned off in the test, she is gone from both person and household_member (teacher and agent); parent counts match between the two tables for teacher and agent |
-| 8 | catalog | Re-ran 0004's sweep: every function in `public`/`restricted` owned by `salty_owner`, EXECUTE revoked from PUBLIC. It found one: `objective_levels_ok(jsonb)` (0005, owned by the migration user, PUBLIC execute). Granted it to `salty_tools_teacher`, because a CHECK constraint runs its function as the writing role. | `f8`: RLS on every table in public (lists any missing); salty_owner owns every table/view (lists others); no PUBLIC-executable function in public/restricted (lists them); salty_owner owns every function; teacher tools can still insert an objective with `levels` |
+Commits: 0cbe038 (migration), b602852 (importer), 383b9e8 (tests + fixture), f52aa8a (Makefile,
+README, status log), then this report.
 
-### How the evidence agent path is told apart (item 5)
+## Commands run and results
 
-The database can see only the role and the run log. A school-wide measure from a tools role needs
-the `salty_agent` role (teacher and student policies require a section) and `recorded_by_run` set
-to an **unfinished** `agent_run` of the same caller (`acting_for_person_id = salty.person_id`) with
-`agent = 'evidence'` and `caller_role = 'agent:evidence'`, which only `start_agent_run` can create.
-Limit: the agent name is declared by pacifica-tools, not proven; any salty_agent session could
-start a run called evidence. A dedicated database role for the Evidence agent would make it
-unforgeable (question 2).
+- `make test` (throwaway DB): **all 8 files pass**: approval_owner, calendar (28 checks),
+  consent_gate, five_levels, rls, v02_mastery_studentos, import_calendar (12 checks),
+  import_objectives. The earlier suites still pass with 0007 applied; rls.sql's "salty_owner owns
+  every table" and "RLS is on for every table" also cover the new tables.
+- Calendar checks cover: A/B days, alternating Fridays, a Friday with no letter, a Saturday, a
+  single-day off, a multi-day break (both ends inclusive, school again after), the day before
+  `first_day` and after `last_day`, teaching weeks (break week absent, Monday-off week flagged),
+  overlapping years refused, bad Friday / A-B / day-off rows refused, every tools role reads but
+  cannot write, `--dry-run` writes nothing, re-import idempotent (md5 of all calendar rows), a
+  changed file replaces bells and days off, four kinds of bad file refused without changing anything.
+- One failure on the way: my test helpers compared booleans as `true` but `concat_ws` prints `t`.
+  Fixed in the tests; the function was right.
 
-## Proof that each test fails before 0006
+## Not done
 
-Scratch scripts in `.night/` (untracked): `before_db.sh` builds a throwaway database with
-migrations up to a cutoff plus fixtures; `prove_items.sh` runs the test header + one item section
-+ rollback. Results:
+- The real calendar is not imported. Seno, after 0007 is merged and `make migrate` has run on
+  salty_dev: preview with `scripts/import_calendar.py ~/Classes/schedule.toml --dry-run`, then
+  `make import-calendar`.
+- No pacifica-tools changes (other repo). Suggested next tools below.
 
-```
-== before (0001-0005)
-item 1: FAIL -> FAILED: f1 teacher tools cannot insert an approval item that is already approved (statement succeeded)
-item 2: FAIL -> FAILED: f2 teacher tools cannot insert a run directly (statement succeeded)
-item 3: FAIL -> FAILED: f3 a student cannot mark their project a Salty feature (statement succeeded)
-item 4: FAIL -> FAILED: f4 affirmed_by without affirmed_at is refused (statement succeeded)
-item 5: FAIL -> FAILED: f5 an agent cannot update a measure (statement succeeded)
-item 6: FAIL -> FAILED: f6 an agent cannot draft about a taught student who denied ai_processing (Iris) (statement succeeded)
-item 7: FAIL -> FAILED: f7 teacher does not see that parent in household_member either
-item 8: FAIL -> FAILED: f8 no function in public or restricted is executable by PUBLIC: objective_levels_ok(jsonb)
-== after (0001-0006)
-item 1..8: PASS
-```
+## What pacifica-tools should call next
 
-The item 4 student-policy check alone also fails before and passes after. Both throwaway databases
-were dropped.
-
-## Commands run
-
-- `make test` before any change: all 6 suites PASS.
-- `.night/before_db.sh` (0005 and 0006 cutoffs) + `.night/prove_items.sh`: results above.
-- `make test` after: PASS approval_owner, consent_gate, five_levels, rls_followups (49 checks),
-  rls, v02_mastery_studentos, import_objectives.sh. 216 `ok:` lines in total.
-
-## Not done, and why
-
-- **No separate AI role for approvals** (`salty_tools_teacher_ai`): the task said not to build it.
-  A model session working through teacher tools can still *decide* the teacher's own pending
-  items, because the database can't tell a model session from the teacher (question 1).
-- **Teacher approval items about a person** are not limited to their own students; item 6 asked
-  for agents only (question 3).
-- **No event trigger** to enable RLS and set the owner on new tables automatically. The f8 checks
-  will fail `make test` if 0007/0008 (or later) add a table without RLS, owned by someone other
-  than salty_owner, or a function executable by PUBLIC; that is the guard. Note for 0007/0008:
-  migrations run as the migration user, so a new function there will be PUBLIC-executable and
-  owned by that user unless the migration revokes and re-owns it.
-- **pacifica-tools** is not changed (other repo). It does not write agent_run directly or update
-  measures as an agent, as far as I read `src/tools/teacher.ts` (log_measure inserts a section
-  measure), so nothing there should break. A school-wide evidence tool would need to pass
-  `recorded_by_run`.
+- **`get_my_today`** (student or teacher): `select * from school_day(current_date)`. If `meets`,
+  list the caller's sections for today's letter with times from `school_block`; if not, return
+  `off_label` (or "no school"). Next school day: the first `d > today` where `school_day(d).meets`.
+- **`get_class_today(section)`** (teacher): the same for one section, plus the teaching week
+  (`teaching_week` row for `date_trunc('week', today)`) so it can pull that week's objectives
+  (`objective.week`).
+- **Missing piece for both:** `section` has no block number or A/B letter, so Salty can't yet say
+  *when* a class meets. That needs a small migration (for example `section.block smallint` and
+  `section.day_letter text check (day_letter in ('A','B'))`) and a source for the values.
 
 ## Questions for Seno
 
-1. Should approvals be decided only from a session the model can't drive (a separate
-   `salty_tools_teacher_ai` role for model sessions, without UPDATE on approval_item), or is the
-   teacher-tools approval flow trusted as is?
-2. Evidence agent: is "salty_agent + an open evidence run" enough, or do you want a dedicated
-   `salty_evidence_agent` database role (its own login) for school-wide measures?
-3. Should a teacher's own approval items about a person also require that they teach that
-   person (agents now must)?
-4. Should students also lose the ability to change `status` freely (any text today), e.g. limit it
-   to a fixed list such as proposed / building / shipped?
+1. Does the real `schedule.toml` give a letter for **every** school Friday? If one is missing,
+   `school_day` says school meets with an unknown letter, and the importer prints a warning.
+2. Are there **special bell schedules** (late start, assembly, half days, finals)? The format has
+   one bell schedule; those days would need their own table.
+3. Where should each section's **block and A/B day** come from (OmaMastery, Blackbaud)?
+4. Spring break: today you said March 29 – April 9; `docs/decisions.md` says 2027-03-29 to 04-11.
+   April 10–11 is a weekend, so both give the same school days. The calendar file is the source of
+   truth either way; nothing here hard-codes it.
+5. The fixture year in `fixtures/01_people_classes.sql` starts 2026-08-19. Importing the real file
+   moves `school_year` 2026-27 to the real first and last day (matched by overlapping dates, label
+   kept). Is matching by dates OK, rather than requiring a `label` key in the file? (An optional
+   `label = "..."` in the file is used when a new year is created.)
