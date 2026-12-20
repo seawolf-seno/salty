@@ -1,8 +1,8 @@
 # Salty
 
 Pacifica Christian High School's school record: one PostgreSQL database, one person record for
-life. The consent gate function and its guards live in the database; `pacifica-tools` must
-call the gate on every per-student read (row-level security that forces it is not built yet). Part of PacOS (school-owned OS, data and AI
+life. The consent gate function and its guards live in the database, and row-level security
+(migration 0004) enforces the gate on every per-student read for the three tools roles. Part of PacOS (school-owned OS, data and AI
 platform on Omarchy). AI and apps reach Salty only through `pacifica-tools`, never directly.
 
 Design: "Salty: Database Schema v0.1" (2026-09-22). This repo is that design written as SQL.
@@ -16,10 +16,14 @@ invented (`is_sample = true`). Real records never go in git.
 |---|---|
 | `migrations/0001_v0_1_schema.sql` | v0.1: eight areas (people, admissions, academics, formation, Forge, consent, alumni, connections) |
 | `migrations/0002_v0_2_mastery_body_agents.sql` | v0.2: objectives, in-person mastery checks, practice, the Body (moments, gifts, service, reflection), Frontier projects, agent runs and approvals, evidence; StudentOS additions (`locker_ref`, `section_mode`, `ai_level`, `student_ai_enabled` flag, off) |
+| `migrations/0003_approval_owner.sql` | Approval items and agent runs record whose they are; only the owner decides |
+| `migrations/0004_roles_rls.sql` | Database roles, `current_person_id()`, row-level security on every table, owner-only guards |
 | `fixtures/01_people_classes.sql` | Six fictional students, their families, two staff, five spring 2027 courses, mixed consent |
 | `fixtures/02_mastery_body.sql` | 30 placeholder objectives, mastery checks, practice, 10 moments, service, modes, AI level 0 for everyone |
 | `tests/consent_gate.sql` | Consent gate and guard tests (28 checks) |
 | `tests/v02_mastery_studentos.sql` | Mastery, AI ladder, Locker pointer, mode and approval rules (22 checks) |
+| `tests/approval_owner.sql` | Approval items need an owner; only the owner decides (3 checks) |
+| `tests/rls.sql` | Roles and row-level security, run as each role with a person id |
 | `scripts/import_objectives.py` | Loads OmaMastery `plan.toml` course maps into `objective` (upsert by course + code); `make import-drafts` loads the spring 2027 maps |
 | `scripts/migrate.sh` | Applies numbered migrations once each, tracked in `schema_migrations` |
 
@@ -43,9 +47,36 @@ v0.2 guards: only staff issue mastery levels (five: not yet, beginning, developi
 (flag changes are audited); Locker pointers never carry `private` notes; approved items record who
 approved them; Frontier projects name a beneficiary.
 
-Not built yet: database roles and row-level security from `access_rule` (so today any direct
-connection can read tables without calling the gate), a rule limiting who may insert sample rows,
-importers, and the consent reset at graduation.
+Not built yet: importers beyond course maps, and the consent reset at graduation.
+
+## Roles and row-level security (0004)
+
+Four NOLOGIN group roles. Each caller connects as its own login role that is a member of one:
+
+| Role | Who | Sees |
+|---|---|---|
+| `salty_owner` | migrations | everything; owns every table, view and function |
+| `salty_tools_teacher` | pacifica-tools, teacher caller | own sections' students and their parents; writes as themselves |
+| `salty_tools_student` | pacifica-tools, student caller | only rows where they are the subject; classmates' names |
+| `salty_agent` | night and scheduled agents | like the teacher it acts for, only students who allow `ai_processing`; never writes `mastery_check` |
+
+Per transaction the caller sets who it acts for:
+
+```sql
+begin;
+set local salty.person_id = '<person uuid>';   -- read by current_person_id(); unset = sees nothing
+...
+commit;
+```
+
+Every per-student read passes `consent_allows(subject, purpose)` in the policy itself (purposes
+`mastery`, `moments`, `locker_sync`; agents also need `ai_processing`). A real person is invisible to
+every tools role while the pilot is closed. Students never get `practice_item.answer_key`;
+`practice_answer(item)` returns it after their attempt. `start_agent_run` / `finish_agent_run` are
+the only way a tools role writes `agent_run`. Only `salty_owner` may change `pilot_setting` or
+`platform_flag` or add sample people (grants plus triggers). Superusers and the table owner bypass
+RLS, so tools must never connect as either. New migrations should run `set local role salty_owner`
+after any statement that needs a superuser, so new objects belong to `salty_owner`.
 
 ## Run it locally (Omarchy)
 
@@ -67,8 +98,9 @@ Environment=POSTGRES_HOST_AUTH_METHOD=trust
 WantedBy=default.target
 ```
 
-Trust auth gives any local user full access. Replace it with real roles and passwords before
-any real data.
+Trust auth gives any local user full access, and that user is a superuser, which bypasses
+row-level security. Before any real data: replace trust auth, and connect tools only as login
+roles that are members of the tools roles above.
 
 ```bash
 systemctl --user daemon-reload && systemctl --user start salty-db
