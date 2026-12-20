@@ -39,7 +39,7 @@ for that purpose is `granted`, not revoked and not expired. Other guards in the 
 - AI-generated rows must point to an `approved` prompt version.
 - A Forge tier cannot be granted without evidence.
 
-v0.2 guards: only staff issue mastery levels; `ai_level` stays 0 while `student_ai_enabled` is off
+v0.2 guards: only staff issue mastery levels (five: not yet, beginning, developing, proficient, extending; 0005); `ai_level` stays 0 while `student_ai_enabled` is off
 (flag changes are audited); Locker pointers never carry `private` notes; approved items record who
 approved them; Frontier projects name a beneficiary.
 

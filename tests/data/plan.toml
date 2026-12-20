@@ -13,3 +13,18 @@ code = "TF-90"
 sort = 90
 i_can = "I can pass the import test."
 in_person_check = "The test runner checks the row."
+group = "Testing"
+also = ["Lab skills"]
+week = "2027-01-04"
+idea = "testing"
+
+[objective.levels]
+not_yet = "I have not tried the test."
+beginning = "I ran the test once with help."
+
+[[objective]]
+id = "fictional-fall-review"
+title = "A fall objective kept for review"
+group = "Testing"
+review = true
+from = "fall-2026"
