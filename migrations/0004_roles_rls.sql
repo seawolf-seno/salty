@@ -102,6 +102,16 @@ language sql stable security definer set search_path = public, pg_temp as $$
       and r.student_person_id = p_student and (r.dropped_on is null or r.dropped_on > current_date))
 $$;
 
+-- The consent gate as callers may ask it (privacy review 2026-12-20). consent_allows() answers
+-- about anyone, so no tools role may call it directly: a student could learn a classmate's
+-- family's decision. Policies and helpers call consent_ok(), which answers only about the
+-- caller themselves or a student the caller teaches, and is false for everyone else.
+create function consent_ok(p_person uuid, p_purpose text) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select (p_person = current_person_id() or teaches_student(p_person))
+     and consent_allows(p_person, p_purpose)
+$$;
+
 -- Student-side helpers also require the calling student to be in the record, so a real student
 -- sees nothing at all (not even classmates' names) while the pilot is closed.
 create function attends_section(p_section uuid) returns boolean
@@ -149,14 +159,14 @@ language sql stable security definer set search_path = public, pg_temp as $$
     join household_member s on s.household_id = g.household_id and s.relationship = 'student'
     where g.person_id = p and g.relationship in ('parent', 'guardian') and g.can_view_student_records
       and teaches_student(s.person_id)
-      and (not p_ai_only or consent_allows(s.person_id, 'ai_processing')))
+      and (not p_ai_only or consent_ok(s.person_id, 'ai_processing')))
 $$;
 
 create function household_of_taught_student(p_household uuid, p_ai_only boolean) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select exists (select 1 from household_member
                  where household_id = p_household and relationship = 'student' and teaches_student(person_id)
-                   and (not p_ai_only or consent_allows(person_id, 'ai_processing')))
+                   and (not p_ai_only or consent_ok(person_id, 'ai_processing')))
 $$;
 
 -- ---------------------------------------------------------------- run log for every caller
@@ -212,7 +222,8 @@ $$;
 create function practice_answer(p_item uuid) returns text
 language sql stable security definer set search_path = public, pg_temp as $$
   select i.answer_key from practice_item i
-  where i.id = p_item and consent_allows(current_person_id(), 'mastery')
+  where i.id = p_item and consent_ok(current_person_id(), 'mastery')
+    and i.reviewed_by is not null and attends_course(item_course(i.id))
     and exists (select 1 from practice_attempt a
                 where a.item_id = i.id and a.student_person_id = current_person_id()
                   and a.attempted_at is not null)
@@ -293,15 +304,16 @@ alter default privileges for role salty_owner in schema public revoke all on tab
 
 -- Helpers the policies call run with the caller's privileges, so callers need EXECUTE.
 grant execute on function
-  current_person_id(), pilot_is_open(), consent_allows(uuid, text), flag_enabled(text), is_staff(uuid),
-  is_active_student(uuid),
+  current_person_id(), pilot_is_open(), consent_ok(uuid, text), flag_enabled(text), is_staff(uuid),
   in_record(uuid), teaches_section(uuid), teaches_course(uuid), teaches_student(uuid),
   teaches_student_in_course(uuid, uuid), attends_section(uuid), attends_course(uuid), is_classmate(uuid),
   teaches_me(uuid), parent_of_taught_student(uuid, boolean), household_of_taught_student(uuid, boolean),
   objective_course(uuid), item_course(uuid), is_project_member(uuid),
   start_agent_run(text, text, text, text, text), finish_agent_run(uuid, boolean, text, text)
   to salty_tools_teacher, salty_tools_student, salty_agent;
-grant execute on function practice_answer(uuid) to salty_tools_student;
+grant execute on function practice_answer(uuid), is_active_student(uuid) to salty_tools_student;
+-- consent_allows(uuid, text) stays owner-only: callers go through consent_ok().
+revoke execute on function consent_allows(uuid, text) from public;
 
 -- ======================================================= RLS on every table
 -- Every table gets RLS; a table with no policy for a role returns nothing to it. Owner bypasses.
@@ -343,7 +355,7 @@ create policy person_student on person for select to salty_tools_student using (
   in_record(id) and (id = current_person_id() or is_classmate(id) or teaches_me(id)));
 create policy person_agent on person for select to salty_agent using (
   is_staff(current_person_id()) and in_record(id)
-  and (id = current_person_id() or is_staff(id) or (teaches_student(id) and consent_allows(id, 'ai_processing'))
+  and (id = current_person_id() or is_staff(id) or (teaches_student(id) and consent_ok(id, 'ai_processing'))
        or parent_of_taught_student(id, true)));
 
 -- Students get no household rows. Teachers see the student and the parents/guardians, not
@@ -359,11 +371,11 @@ create policy household_member_teacher on household_member for select to salty_t
          and (teaches_student(person_id) or (relationship in ('parent', 'guardian') and in_record(person_id))));
 create policy household_member_agent on household_member for select to salty_agent
   using (household_of_taught_student(household_id, true)
-         and ((teaches_student(person_id) and consent_allows(person_id, 'ai_processing'))
+         and ((teaches_student(person_id) and consent_ok(person_id, 'ai_processing'))
               or (relationship in ('parent', 'guardian') and in_record(person_id))));
 
 -- ======================================================= consent_grant
--- STRICT: agents read no consent rows; they call consent_allows().
+-- STRICT: agents read no consent rows; they call consent_ok().
 grant select on consent_grant to salty_tools_teacher, salty_tools_student;
 create policy consent_teacher on consent_grant for select to salty_tools_teacher
   using (teaches_student(subject_person_id));
@@ -380,7 +392,7 @@ create policy roster_teacher on section_roster for select to salty_tools_teacher
   using (teaches_section(section_id) and in_record(student_person_id));
 create policy roster_agent on section_roster for select to salty_agent
   using (teaches_section(section_id) and in_record(student_person_id)
-         and consent_allows(student_person_id, 'ai_processing'));
+         and consent_ok(student_person_id, 'ai_processing'));
 create policy roster_student on section_roster for select to salty_tools_student
   using (attends_section(section_id) and in_record(student_person_id)
          and (dropped_on is null or dropped_on > current_date));
@@ -421,16 +433,16 @@ grant select on mastery_check to salty_agent, salty_tools_student;
 grant select on current_mastery to salty_tools_teacher, salty_agent, salty_tools_student;
 create policy mastery_teacher_read on mastery_check for select to salty_tools_teacher
   using (teaches_student_in_course(student_person_id, objective_course(objective_id))
-         and consent_allows(student_person_id, 'mastery'));
+         and consent_ok(student_person_id, 'mastery'));
 create policy mastery_teacher_insert on mastery_check for insert to salty_tools_teacher
   with check (checked_by = current_person_id()
               and teaches_student_in_course(student_person_id, objective_course(objective_id))
-              and consent_allows(student_person_id, 'mastery'));
+              and consent_ok(student_person_id, 'mastery'));
 create policy mastery_agent_read on mastery_check for select to salty_agent
   using (teaches_student_in_course(student_person_id, objective_course(objective_id))
-         and consent_allows(student_person_id, 'mastery') and consent_allows(student_person_id, 'ai_processing'));
+         and consent_ok(student_person_id, 'mastery') and consent_ok(student_person_id, 'ai_processing'));
 create policy mastery_student on mastery_check for select to salty_tools_student
-  using (student_person_id = current_person_id() and consent_allows(student_person_id, 'mastery'));
+  using (student_person_id = current_person_id() and consent_ok(student_person_id, 'mastery'));
 
 -- ======================================================= practice_attempt
 -- Teachers and agents schedule practice (insert); students attempt their own (update two columns).
@@ -438,16 +450,16 @@ grant select, insert on practice_attempt to salty_tools_teacher, salty_agent;
 grant select, insert on practice_attempt to salty_tools_student;
 grant update (attempted_at, correct) on practice_attempt to salty_tools_student;
 create policy attempt_teacher on practice_attempt for all to salty_tools_teacher
-  using (teaches_student_in_course(student_person_id, item_course(item_id)) and consent_allows(student_person_id, 'mastery'))
-  with check (teaches_student_in_course(student_person_id, item_course(item_id)) and consent_allows(student_person_id, 'mastery'));
+  using (teaches_student_in_course(student_person_id, item_course(item_id)) and consent_ok(student_person_id, 'mastery'))
+  with check (teaches_student_in_course(student_person_id, item_course(item_id)) and consent_ok(student_person_id, 'mastery'));
 create policy attempt_agent on practice_attempt for all to salty_agent
-  using (teaches_student_in_course(student_person_id, item_course(item_id)) and consent_allows(student_person_id, 'mastery')
-         and consent_allows(student_person_id, 'ai_processing'))
-  with check (teaches_student_in_course(student_person_id, item_course(item_id)) and consent_allows(student_person_id, 'mastery')
-              and consent_allows(student_person_id, 'ai_processing'));
+  using (teaches_student_in_course(student_person_id, item_course(item_id)) and consent_ok(student_person_id, 'mastery')
+         and consent_ok(student_person_id, 'ai_processing'))
+  with check (teaches_student_in_course(student_person_id, item_course(item_id)) and consent_ok(student_person_id, 'mastery')
+              and consent_ok(student_person_id, 'ai_processing'));
 create policy attempt_student on practice_attempt for all to salty_tools_student
-  using (student_person_id = current_person_id() and consent_allows(student_person_id, 'mastery'))
-  with check (student_person_id = current_person_id() and consent_allows(student_person_id, 'mastery')
+  using (student_person_id = current_person_id() and consent_ok(student_person_id, 'mastery'))
+  with check (student_person_id = current_person_id() and consent_ok(student_person_id, 'mastery')
               and attends_course(item_course(item_id)));
 
 -- ======================================================= the Body: moment, observation, gift_observation
@@ -458,57 +470,57 @@ grant insert on gift_observation to salty_agent;
 grant select on moment, observation, gift_observation to salty_tools_student;
 
 create policy moment_teacher_read on moment for select to salty_tools_teacher
-  using (teaches_student(subject_person_id) and consent_allows(subject_person_id, 'moments'));
+  using (teaches_student(subject_person_id) and consent_ok(subject_person_id, 'moments'));
 create policy moment_teacher_insert on moment for insert to salty_tools_teacher
   with check (author_person_id = current_person_id() and teaches_student(subject_person_id)
-              and consent_allows(subject_person_id, 'moments'));
+              and consent_ok(subject_person_id, 'moments'));
 create policy moment_teacher_update on moment for update to salty_tools_teacher
   using (author_person_id = current_person_id() and teaches_student(subject_person_id)
-         and consent_allows(subject_person_id, 'moments'))
+         and consent_ok(subject_person_id, 'moments'))
   with check (author_person_id = current_person_id() and teaches_student(subject_person_id)
-              and consent_allows(subject_person_id, 'moments'));
+              and consent_ok(subject_person_id, 'moments'));
 create policy moment_agent on moment for select to salty_agent
-  using (teaches_student(subject_person_id) and consent_allows(subject_person_id, 'moments')
-         and consent_allows(subject_person_id, 'ai_processing'));
+  using (teaches_student(subject_person_id) and consent_ok(subject_person_id, 'moments')
+         and consent_ok(subject_person_id, 'ai_processing'));
 create policy moment_student on moment for select to salty_tools_student
   using (subject_person_id = current_person_id() and visible_to_student
-         and consent_allows(subject_person_id, 'moments'));
+         and consent_ok(subject_person_id, 'moments'));
 
 create policy observation_teacher_read on observation for select to salty_tools_teacher
-  using (teaches_student(student_person_id) and consent_allows(student_person_id, 'moments'));
+  using (teaches_student(student_person_id) and consent_ok(student_person_id, 'moments'));
 create policy observation_teacher_insert on observation for insert to salty_tools_teacher
   with check (observer_person_id = current_person_id() and teaches_student(student_person_id)
-              and consent_allows(student_person_id, 'moments'));
+              and consent_ok(student_person_id, 'moments'));
 create policy observation_teacher_update on observation for update to salty_tools_teacher
   using (observer_person_id = current_person_id() and teaches_student(student_person_id)
-         and consent_allows(student_person_id, 'moments'))
+         and consent_ok(student_person_id, 'moments'))
   with check (observer_person_id = current_person_id() and teaches_student(student_person_id)
-              and consent_allows(student_person_id, 'moments'));
+              and consent_ok(student_person_id, 'moments'));
 create policy observation_agent on observation for select to salty_agent
-  using (teaches_student(student_person_id) and consent_allows(student_person_id, 'moments')
-         and consent_allows(student_person_id, 'ai_processing'));
+  using (teaches_student(student_person_id) and consent_ok(student_person_id, 'moments')
+         and consent_ok(student_person_id, 'ai_processing'));
 -- STRICT: 'student' visibility only ('family' is not read as visible to the student).
 create policy observation_student on observation for select to salty_tools_student
   using (student_person_id = current_person_id() and visibility = 'student'
-         and consent_allows(student_person_id, 'moments'));
+         and consent_ok(student_person_id, 'moments'));
 
 create policy gift_teacher_read on gift_observation for select to salty_tools_teacher
-  using (teaches_student(person_id) and consent_allows(person_id, 'moments'));
+  using (teaches_student(person_id) and consent_ok(person_id, 'moments'));
 create policy gift_teacher_insert on gift_observation for insert to salty_tools_teacher
-  with check (teaches_student(person_id) and consent_allows(person_id, 'moments')
+  with check (teaches_student(person_id) and consent_ok(person_id, 'moments')
               and (affirmed_by is null or affirmed_by = current_person_id()));
 create policy gift_teacher_update on gift_observation for update to salty_tools_teacher
-  using (teaches_student(person_id) and consent_allows(person_id, 'moments'))
-  with check (teaches_student(person_id) and consent_allows(person_id, 'moments')
+  using (teaches_student(person_id) and consent_ok(person_id, 'moments'))
+  with check (teaches_student(person_id) and consent_ok(person_id, 'moments')
               and (affirmed_by is null or affirmed_by = current_person_id()));
 create policy gift_agent_read on gift_observation for select to salty_agent
-  using (teaches_student(person_id) and consent_allows(person_id, 'moments') and consent_allows(person_id, 'ai_processing'));
+  using (teaches_student(person_id) and consent_ok(person_id, 'moments') and consent_ok(person_id, 'ai_processing'));
 create policy gift_agent_insert on gift_observation for insert to salty_agent
-  with check (teaches_student(person_id) and consent_allows(person_id, 'moments') and consent_allows(person_id, 'ai_processing')
+  with check (teaches_student(person_id) and consent_ok(person_id, 'moments') and consent_ok(person_id, 'ai_processing')
               and proposed_by = 'body_agent' and affirmed_by is null and affirmed_at is null);
 -- A gift shows to the student only once a human has affirmed it.
 create policy gift_student on gift_observation for select to salty_tools_student
-  using (person_id = current_person_id() and affirmed_at is not null and consent_allows(person_id, 'moments'));
+  using (person_id = current_person_id() and affirmed_at is not null and consent_ok(person_id, 'moments'));
 
 -- ======================================================= reflection, service_commitment
 -- reflection is a Locker pointer: purpose locker_sync. STRICT: service_commitment uses 'moments'
@@ -516,19 +528,19 @@ create policy gift_student on gift_observation for select to salty_tools_student
 grant select on reflection, service_commitment to salty_tools_teacher, salty_agent;
 grant select, insert, update on reflection, service_commitment to salty_tools_student;
 create policy reflection_teacher on reflection for select to salty_tools_teacher
-  using (teaches_student(person_id) and consent_allows(person_id, 'locker_sync'));
+  using (teaches_student(person_id) and consent_ok(person_id, 'locker_sync'));
 create policy reflection_agent on reflection for select to salty_agent
-  using (teaches_student(person_id) and consent_allows(person_id, 'locker_sync') and consent_allows(person_id, 'ai_processing'));
+  using (teaches_student(person_id) and consent_ok(person_id, 'locker_sync') and consent_ok(person_id, 'ai_processing'));
 create policy reflection_student on reflection for all to salty_tools_student
-  using (person_id = current_person_id() and consent_allows(person_id, 'locker_sync'))
-  with check (person_id = current_person_id() and consent_allows(person_id, 'locker_sync'));
+  using (person_id = current_person_id() and consent_ok(person_id, 'locker_sync'))
+  with check (person_id = current_person_id() and consent_ok(person_id, 'locker_sync'));
 create policy commitment_teacher on service_commitment for select to salty_tools_teacher
-  using (teaches_student(person_id) and consent_allows(person_id, 'moments'));
+  using (teaches_student(person_id) and consent_ok(person_id, 'moments'));
 create policy commitment_agent on service_commitment for select to salty_agent
-  using (teaches_student(person_id) and consent_allows(person_id, 'moments') and consent_allows(person_id, 'ai_processing'));
+  using (teaches_student(person_id) and consent_ok(person_id, 'moments') and consent_ok(person_id, 'ai_processing'));
 create policy commitment_student on service_commitment for all to salty_tools_student
-  using (person_id = current_person_id() and consent_allows(person_id, 'moments'))
-  with check (person_id = current_person_id() and consent_allows(person_id, 'moments'));
+  using (person_id = current_person_id() and consent_ok(person_id, 'moments'))
+  with check (person_id = current_person_id() and consent_ok(person_id, 'moments'));
 
 -- ======================================================= service_opportunity, project, project_member
 grant select, insert, update on service_opportunity, project, project_member to salty_tools_teacher;
@@ -543,19 +555,30 @@ create policy opportunity_teacher_insert on service_opportunity for insert to sa
   with check (is_staff(current_person_id()));
 create policy opportunity_teacher_update on service_opportunity for update to salty_tools_teacher
   using (is_staff(current_person_id())) with check (is_staff(current_person_id()));
-create policy project_staff_read on project for select
-  to salty_tools_teacher, salty_agent using (is_staff(current_person_id()));
-create policy project_student_read on project for select
-  to salty_tools_student using (in_record(current_person_id()));
+-- A project is visible to the teacher of its owner or its section, and to its own members and
+-- section; never school-wide (privacy review 2026-12-20). Agents also need the owner's
+-- ai_processing consent. Real owners stay hidden while the pilot is closed (in_record).
+create policy project_teacher_read on project for select to salty_tools_teacher
+  using (in_record(owner_person_id) and (owner_person_id = current_person_id()
+         or teaches_student(owner_person_id) or teaches_section(section_id)));
+create policy project_agent_read on project for select to salty_agent
+  using (in_record(owner_person_id) and teaches_student(owner_person_id)
+         and consent_ok(owner_person_id, 'ai_processing'));
+create policy project_student_read on project for select to salty_tools_student
+  using (in_record(owner_person_id) and (is_project_member(id) or attends_section(section_id)));
 create policy project_teacher_insert on project for insert to salty_tools_teacher
-  with check (is_staff(current_person_id()));
+  with check (is_staff(current_person_id()) and (owner_person_id = current_person_id()
+              or teaches_student(owner_person_id)));
 create policy project_teacher_update on project for update to salty_tools_teacher
-  using (is_staff(current_person_id())) with check (is_staff(current_person_id()));
+  using (owner_person_id = current_person_id() or teaches_student(owner_person_id) or teaches_section(section_id))
+  with check (owner_person_id = current_person_id() or teaches_student(owner_person_id) or teaches_section(section_id));
 -- STRICT: students update projects they belong to; they do not create projects or change members.
 create policy project_student_update on project for update to salty_tools_student
   using (is_project_member(id)) with check (is_project_member(id));
+-- A teacher adds or changes membership only for their own students (or themselves).
 create policy member_teacher on project_member for all to salty_tools_teacher
-  using (is_staff(current_person_id())) with check (is_staff(current_person_id()));
+  using (person_id = current_person_id() or teaches_student(person_id))
+  with check (person_id = current_person_id() or teaches_student(person_id));
 create policy member_student on project_member for select to salty_tools_student
   using (person_id = current_person_id() and in_record(person_id));
 
@@ -574,27 +597,27 @@ create policy mode_student on section_mode for select to salty_tools_student usi
 grant select, insert, update on ai_level to salty_tools_teacher;
 grant select on ai_level to salty_agent, salty_tools_student;
 create policy ai_level_teacher on ai_level for all to salty_tools_teacher
-  using (teaches_student_in_course(student_person_id, course_id) and consent_allows(student_person_id, 'mastery'))
-  with check (teaches_student_in_course(student_person_id, course_id) and consent_allows(student_person_id, 'mastery')
+  using (teaches_student_in_course(student_person_id, course_id) and consent_ok(student_person_id, 'mastery'))
+  with check (teaches_student_in_course(student_person_id, course_id) and consent_ok(student_person_id, 'mastery')
               and (granted_by is null or granted_by = current_person_id()));
 create policy ai_level_agent on ai_level for select to salty_agent
-  using (teaches_student_in_course(student_person_id, course_id) and consent_allows(student_person_id, 'mastery')
-         and consent_allows(student_person_id, 'ai_processing'));
+  using (teaches_student_in_course(student_person_id, course_id) and consent_ok(student_person_id, 'mastery')
+         and consent_ok(student_person_id, 'ai_processing'));
 create policy ai_level_student on ai_level for select to salty_tools_student
-  using (student_person_id = current_person_id() and consent_allows(student_person_id, 'mastery'));
+  using (student_person_id = current_person_id() and consent_ok(student_person_id, 'mastery'));
 
 -- ======================================================= locker_ref
 -- STRICT: students insert and update their own pointers but cannot delete them.
 grant select on locker_ref to salty_tools_teacher, salty_agent;
 grant select, insert, update on locker_ref to salty_tools_student;
 create policy locker_teacher on locker_ref for select to salty_tools_teacher
-  using ('teacher' = any(share) and teaches_student(person_id) and consent_allows(person_id, 'locker_sync'));
+  using ('teacher' = any(share) and teaches_student(person_id) and consent_ok(person_id, 'locker_sync'));
 create policy locker_agent on locker_ref for select to salty_agent
-  using ('teacher' = any(share) and teaches_student(person_id) and consent_allows(person_id, 'locker_sync')
-         and consent_allows(person_id, 'ai_processing'));
+  using ('teacher' = any(share) and teaches_student(person_id) and consent_ok(person_id, 'locker_sync')
+         and consent_ok(person_id, 'ai_processing'));
 create policy locker_student on locker_ref for all to salty_tools_student
-  using (person_id = current_person_id() and consent_allows(person_id, 'locker_sync'))
-  with check (person_id = current_person_id() and consent_allows(person_id, 'locker_sync'));
+  using (person_id = current_person_id() and consent_ok(person_id, 'locker_sync'))
+  with check (person_id = current_person_id() and consent_ok(person_id, 'locker_sync'));
 
 -- ======================================================= approvals, agent runs, evidence
 -- Only the owner sees or decides an approval item (0003). STRICT: agents create items for the

@@ -418,4 +418,51 @@ select pg_temp.allows_as('salty_owner', null,
   $$insert into person (legal_first_name, last_name, is_sample) values ('Owner', 'Sample', true)$$,
   'salty_owner can add sample people');
 
+-- ---------------------------------------------------------------- privacy review 2026-12-20
+-- B2: nobody calls consent_allows() directly; consent_ok() answers only about self or taught students.
+select pg_temp.refuses_as('salty_tools_student', :'mateo',
+  format($$select consent_allows(%L, 'ai_processing')$$, :'iris'),
+  'a student cannot call consent_allows() about a classmate');
+select pg_temp.refuses_as('salty_tools_teacher', :'casey',
+  format($$select consent_allows(%L, 'ai_processing')$$, :'mateo'),
+  'a teacher cannot call consent_allows() directly either');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'mateo',
+  format($$select consent_ok(%L, 'research')::text$$, :'iris')) = 'false'
+  and pg_temp.as_text('salty_tools_student', :'mateo',
+  format($$select consent_ok(%L, 'research')::text$$, :'mateo')) = 'true',
+  'consent_ok: a student learns only their own consent, never a classmate''s');
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey',
+  format($$select consent_ok(%L, 'research')::text$$, :'mateo')) = 'true'
+  and pg_temp.as_text('salty_tools_teacher', :'dana',
+  format($$select consent_ok(%L, 'mastery')::text$$, :'mateo')) = 'false',
+  'consent_ok: a teacher learns consent only for students they teach');
+
+-- B1: projects and memberships are scoped to the teacher's own students, never school-wide.
+insert into project (id, name, kind, course_id, owner_person_id, status)
+select 'a1000000-0000-4000-8000-000000000001', 'Iris lab logger (fictional)', 'forge', id, :'iris', 'proposed'
+from course where code = 'ACS';
+insert into project (id, name, kind, course_id, owner_person_id, status)
+select 'a1000000-0000-4000-8000-000000000002', 'Adult learner tool (fictional)', 'forge', id,
+       '8a000000-0000-4000-8000-000000000002', 'proposed'
+from course where code = 'TF';
+select pg_temp.check(pg_temp.as_num('salty_tools_teacher', :'dana', 'select count(*) from project') = 1
+  and pg_temp.as_text('salty_tools_teacher', :'dana', 'select name from project') = 'Iris lab logger (fictional)',
+  'a teacher sees only their own students'' projects (Dana teaches Iris above, not Mateo)');
+select pg_temp.check(pg_temp.as_num('salty_tools_teacher', :'casey', 'select count(*) from project') = 2,
+  'a teacher sees their own students'' projects (Mateo, Iris), not a real student''s while the pilot is closed');
+select pg_temp.check(pg_temp.as_num('salty_agent', :'casey', 'select count(*) from project') = 1,
+  'an agent sees only projects whose owner allows ai_processing (Mateo, not Iris)');
+select pg_temp.check(pg_temp.as_num('salty_tools_student', :'ben', 'select count(*) from project') = 0,
+  'a student does not see classmates'' projects they are not part of');
+select pg_temp.refuses_as('salty_tools_teacher', :'dana',
+  format($$insert into project_member (project_id, person_id, role)
+           values ('a1000000-0000-4000-8000-000000000001', %L, 'reviewer')$$, :'mateo'),
+  'a teacher cannot add a student they don''t teach, even to a project they can see');
+select pg_temp.allows_as('salty_tools_teacher', :'casey',
+  format($$insert into project_member (project_id, person_id, role)
+           select id, %L, 'reviewer' from project where name = 'Wolf Shack inventory script'$$, :'ben'),
+  'a teacher can add their own student to a project');
+select pg_temp.check(pg_temp.as_num('salty_tools_student', :'ben', 'select count(*) from project') = 1,
+  'once a member, the student sees that project');
+
 rollback;
