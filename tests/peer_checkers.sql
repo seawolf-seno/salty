@@ -1,7 +1,9 @@
 -- Peer checkers (migration 0008). Throwaway database; rolls back anyway.
 -- Fictional people (fixtures/01, 02): Iris (…05) holds Extending on CSP-01 (AP CSP); Ben (…06) is
 -- in AP CSP, TF and Physics; Mateo (…04) is in TF and Physics and holds Proficient on TF-01.
--- All three allow 'mastery'. Casey (7a…01) teaches every section.
+-- All three allow 'mastery'. Casey (7a…01) teaches every section; Dana (7a…02) is staff.
+-- Students record peer checks only through record_peer_check(); every refusal a non-owner sees
+-- is exactly 'peer check refused'. Detailed reasons are checked as the owner (direct inserts).
 \set ON_ERROR_STOP on
 begin;
 
@@ -61,19 +63,52 @@ begin
   raise notice 'ok: %', what;
 end $$;
 
--- A peer check insert, as the tool would send it. The objective id is looked up here (as the test
--- role), so the insert is one VALUES row: an "insert ... select" could insert nothing and pass.
-create function pg_temp.peer(p_student text, p_code text, p_level text, p_checker text) returns text
-language sql as $$
-  select format($q$insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_by_role, evidence)
-                   values (%L, %L, %L, %L, 'peer', 'Explained it back at the desk, AI off.')$q$,
-                p_student, (select id from objective where code = p_code), p_level, p_checker)
+-- record_peer_check(student, objective) as a student would call it through pacifica-tools.
+create function pg_temp.rpc(p_student text, p_code text) returns text language sql as $$
+  select format('select record_peer_check(%L, %L, %L)', p_student,
+                (select id from objective where code = p_code), 'Explained it back at the desk, AI off.')
 $$;
+
+-- A direct peer-row insert (owner, teacher or agent paths). One VALUES row, never insert ... select,
+-- which could insert nothing under RLS and "pass".
+create function pg_temp.peer(p_student text, p_code text, p_level text, p_checker text, p_at text default 'now()')
+returns text language sql as $$
+  select format($q$insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_by_role, checked_at)
+                   values (%L, %L, %L, %L, 'peer', %s)$q$,
+                p_student, (select id from objective where code = p_code), p_level, p_checker, p_at)
+$$;
+
+create function pg_temp.teacher_check(p_student text, p_code text, p_level text, p_at interval) returns void
+language sql as $$
+  insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_at)
+  select p_student::uuid, id, p_level::mastery_level, '7a000000-0000-4000-8000-000000000001', now() + p_at
+  from objective where code = p_code
+$$;
+
+-- The owner's direct insert must fail with this exact reason.
+create function pg_temp.owner_refused(q text, pattern text, what text) returns void language plpgsql as $$
+begin
+  begin
+    execute q;
+  exception when others then
+    if sqlerrm not like pattern then raise exception 'FAILED: % (refused for another reason: %)', what, sqlerrm; end if;
+    raise notice 'ok: %', what;
+    return;
+  end;
+  raise exception 'FAILED: % (statement succeeded)', what;
+end $$;
 
 \set mateo '5a000000-0000-4000-8000-000000000004'
 \set iris  '5a000000-0000-4000-8000-000000000005'
 \set ben   '5a000000-0000-4000-8000-000000000006'
 \set casey '7a000000-0000-4000-8000-000000000001'
+\set dana  '7a000000-0000-4000-8000-000000000002'
+
+create function pg_temp.ben_csp01() returns text language sql as $$
+  select checked_by_role || ':' || level from current_mastery
+  where student_person_id = '5a000000-0000-4000-8000-000000000006'
+    and objective_id = (select id from objective where code = 'CSP-01')
+$$;
 
 -- ---------------------------------------------------------------- column and existing rows
 select pg_temp.check((select count(*) from mastery_check where checked_by_role <> 'teacher') = 0
@@ -83,17 +118,45 @@ select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris',
   'select level::text from current_mastery where objective_id = (select id from objective where code = ''CSP-01'')') = 'extending',
   'fixture: Iris holds extending on CSP-01');
 
--- ---------------------------------------------------------------- the allowed peer check
-select pg_temp.allows_as('salty_tools_student', :'iris', pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
-  'a student holding extending checks a classmate in the same course at proficient');
+-- ---------------------------------------------------------------- no oracle for students
+select pg_temp.check(not has_table_privilege('salty_tools_student', 'mastery_check', 'insert')
+                     and not has_any_column_privilege('salty_tools_student', 'mastery_check', 'insert'),
+  'students have no INSERT on mastery_check');
+select pg_temp.check(to_regprocedure('peer_may_check(uuid, uuid, mastery_level)') is null,
+  'peer_may_check() is gone');
+select pg_temp.check(not has_function_privilege('salty_tools_student', 'consent_allows(uuid, text)', 'execute')
+                     and not has_function_privilege('salty_tools_student', 'peer_check_refusal(uuid, uuid, uuid, mastery_level)', 'execute')
+                     and not has_function_privilege('salty_tools_student', 'on_course_roster(uuid, uuid)', 'execute')
+                     and not has_function_privilege('salty_agent', 'peer_check_refusal(uuid, uuid, uuid, mastery_level)', 'execute')
+                     and not has_function_privilege('salty_tools_teacher', 'peer_check_refusal(uuid, uuid, uuid, mastery_level)', 'execute'),
+  'no tools role can execute a function that answers about another person''s consent, roster or level');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', format('select consent_ok(%L, ''mastery'')::text', :'ben')) = 'false',
+  'consent_ok() still answers false about a classmate');
+select pg_temp.check(has_function_privilege('salty_tools_student', 'record_peer_check(uuid, uuid, text)', 'execute')
+                     and not has_function_privilege('salty_tools_teacher', 'record_peer_check(uuid, uuid, text)', 'execute')
+                     and not has_function_privilege('salty_agent', 'record_peer_check(uuid, uuid, text)', 'execute'),
+  'only the student role may call record_peer_check()');
+select pg_temp.refuses_with('salty_tools_student', :'ben', pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
+  'permission denied%', 'a student naming another checker gets only permission denied');
+select pg_temp.refuses_with('salty_tools_teacher', :'casey', pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
+  'peer check refused', 'a teacher naming a student as peer checker gets only the generic error');
+select pg_temp.refuses_with('salty_tools_teacher', :'casey', pg_temp.peer(:'mateo', 'CSP-01', 'proficient', :'iris'),
+  'peer check refused', 'the same generic error when the named checker''s check would be invalid');
+select pg_temp.refuses_with('salty_tools_teacher', :'casey',
+  format($$insert into mastery_check (student_person_id, objective_id, level, checked_by) values (%L, %L, 'proficient', %L)$$,
+         :'ben', (select id from objective where code = 'CSP-01'), :'iris'),
+  'mastery check refused', 'a teacher naming someone else as a teacher checker gets only a generic error');
+
+-- ---------------------------------------------------------------- the allowed peer check (and raising a level)
+select pg_temp.teacher_check(:'ben', 'CSP-01', 'developing', interval '-3 days');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01')) is not null,
+  'record_peer_check: a student holding extending certifies a classmate in the same course');
 select pg_temp.check((select count(*) from mastery_check m join objective o on o.id = m.objective_id
-                      where m.student_person_id = :'ben' and o.code = 'CSP-01'
-                        and m.checked_by = :'iris' and m.checked_by_role = 'peer' and m.level = 'proficient') = 1,
-  'the peer check is recorded with checked_by_role = peer');
-select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben',
-  'select checked_by_role || '':'' || level from current_mastery where objective_id = (select id from objective where code = ''CSP-01'')')
-  = 'peer:proficient',
-  'the checked student sees the peer check as their current level (current_mastery.checked_by_role)');
+                      where m.student_person_id = :'ben' and o.code = 'CSP-01' and m.checked_by = :'iris'
+                        and m.checked_by_role = 'peer' and m.level = 'proficient' and m.ai_condition = 'ai_off') = 1,
+  'the check is stored as peer, proficient, ai_off, checked by the caller');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben', 'select pg_temp.ben_csp01()') = 'peer:proficient',
+  'a peer check raises Developing to Proficient (the checked student sees it in current_mastery)');
 select pg_temp.check(pg_temp.as_num('salty_tools_teacher', :'casey',
   format('select count(*) from mastery_check where student_person_id = %L and checked_by_role = ''peer''', :'ben')) = 1,
   'the teacher sees peer checks for their students');
@@ -101,99 +164,82 @@ select pg_temp.check(pg_temp.as_num('salty_tools_student', :'iris',
   format('select count(*) from mastery_check where student_person_id = %L', :'ben')) = 0,
   'the checker does not read the classmate''s checks');
 
--- ---------------------------------------------------------------- refusals (trigger messages)
--- Mateo holds Proficient on TF-01 and shares TF with Ben.
-select pg_temp.refuses_with('salty_tools_student', :'mateo', pg_temp.peer(:'ben', 'TF-01', 'proficient', :'mateo'),
-  '%must hold extending%', 'refused: the checker holds only proficient');
--- Iris holds Extending on CSP-01, but Mateo is not in AP CSP.
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.peer(:'mateo', 'CSP-01', 'developing', :'iris'),
-  '%both be in the objective''s course%', 'refused: the student is in another course');
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.peer(:'iris', 'CSP-01', 'proficient', :'iris'),
-  '%cannot check themselves%', 'refused: checking themselves');
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.peer(:'ben', 'CSP-01', 'extending', :'iris'),
-  '%at most proficient%', 'refused: a peer issuing extending');
+-- ---------------------------------------------------------------- a peer check never lowers a level
+select pg_temp.teacher_check(:'ben', 'CSP-01', 'extending', interval '1 day');
+do $$ begin execute pg_temp.peer('5a000000-0000-4000-8000-000000000006', 'CSP-01', 'proficient',
+                                 '5a000000-0000-4000-8000-000000000005', $q$now() + interval '2 days'$q$); end $$;
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben', 'select pg_temp.ben_csp01()') = 'teacher:extending',
+  'a teacher''s Extending survives a later peer check');
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', 'select pg_temp.ben_csp01()') = 'teacher:extending',
+  'the teacher sees the same current level');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01')) is not null
+                     and pg_temp.as_text('salty_tools_student', :'ben', 'select pg_temp.ben_csp01()') = 'teacher:extending',
+  'a peer check of a student already above Proficient is accepted (no level signal) and changes nothing');
+select pg_temp.teacher_check(:'ben', 'CSP-01', 'developing', interval '3 days');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben', 'select pg_temp.ben_csp01()') = 'teacher:developing',
+  'a teacher can still lower a level');
 
--- Consent, each side in turn (savepoints undo the denial).
+-- ---------------------------------------------------------------- record_peer_check refusals: one generic error
+-- Mateo holds Proficient on TF-01 and shares TF with Ben.
+select pg_temp.refuses_with('salty_tools_student', :'mateo', pg_temp.rpc(:'ben', 'TF-01'),
+  'peer check refused', 'generic refusal: the checker holds only proficient');
+select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.rpc(:'mateo', 'CSP-01'),
+  'peer check refused', 'generic refusal: the student is in another course');
+select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.rpc(:'iris', 'CSP-01'),
+  'peer check refused', 'generic refusal: checking themselves');
+select pg_temp.refuses_with('salty_tools_student', null, pg_temp.rpc(:'ben', 'CSP-01'),
+  'peer check refused', 'generic refusal: no person id');
 savepoint no_consent;
 insert into consent_grant (subject_person_id, grantor_person_id, scope, status, granted_at)
 values (:'ben', '9a000000-0000-4000-8000-000000000006', 'mastery', 'denied', now());
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
-  '%mastery consent is missing%', 'refused: the checked student''s family denied mastery');
+select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01'),
+  'peer check refused', 'generic refusal: the checked student''s family denied mastery');
+select pg_temp.owner_refused(pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
+  '%mastery consent is missing%', 'owner sees the reason: consent');
 rollback to savepoint no_consent;
 insert into consent_grant (subject_person_id, grantor_person_id, scope, status, granted_at)
 values (:'iris', '9a000000-0000-4000-8000-000000000005', 'mastery', 'denied', now());
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
-  '%mastery consent is missing%', 'refused: the checker''s family denied mastery');
+select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01'),
+  'peer check refused', 'generic refusal: the checker''s family denied mastery');
 rollback to savepoint no_consent;
-
--- Dropped from the course: the checker's roster row no longer counts.
-savepoint dropped;
 update section_roster set dropped_on = current_date
 where student_person_id = :'iris' and section_id = '2b000000-0000-4000-8000-000000000003';
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
-  '%both be in the objective''s course%', 'refused: a checker who dropped the course');
-rollback to savepoint dropped;
-
--- ---------------------------------------------------------------- refusals (RLS and grants)
-select pg_temp.refuses_with('salty_tools_student', :'ben', pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
-  '%row-level security%', 'refused: a student cannot record a peer check in a classmate''s name');
-select pg_temp.refuses_with('salty_tools_student', :'iris',
-  format($$insert into mastery_check (student_person_id, objective_id, level, checked_by)
-           select %L, id, 'proficient', %L from objective where code = 'CSP-01'$$, :'ben', :'iris'),
-  '%staff%', 'refused: a student cannot record a teacher check');
-select pg_temp.refuses_with('salty_tools_student', :'iris',
-  format($$insert into mastery_check (student_person_id, objective_id, level, checked_by)
-           select %L, id, 'proficient', %L from objective where code = 'CSP-01'$$, :'ben', :'casey'),
-  '%row-level security%', 'refused: a student cannot record a teacher check in the teacher''s name');
-select pg_temp.refuses_with('salty_tools_student', :'iris',
-  format($$insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_by_role, checked_at)
-           select %L, id, 'proficient', %L, 'peer', now() + interval '30 days' from objective where code = 'CSP-01'$$,
-         :'ben', :'iris'),
-  '%permission denied%', 'refused: a peer check cannot be dated (checked_at stays now())');
-select pg_temp.refuses_with('salty_tools_student', :'iris',
-  'update mastery_check set level = ''extending''', '%permission denied%',
-  'refused: a student cannot update mastery checks');
+select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01'),
+  'peer check refused', 'generic refusal: a checker who dropped the course');
+rollback to savepoint no_consent;
+select pg_temp.refuses_with('salty_agent', :'iris', pg_temp.rpc(:'ben', 'CSP-01'),
+  'permission denied%', 'an agent cannot call record_peer_check');
 select pg_temp.refuses_with('salty_agent', :'casey', pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
-  '%permission denied%', 'refused: an agent cannot write a peer check');
-select pg_temp.refuses_with('salty_agent', :'iris', pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
-  '%permission denied%', 'refused: an agent cannot write a peer check even with a student''s id');
+  'permission denied%', 'an agent cannot insert a peer check');
 select pg_temp.refuses_with('salty_agent', :'casey',
-  format($$insert into mastery_check (student_person_id, objective_id, level, checked_by)
-           select %L, id, 'proficient', %L from objective where code = 'CSP-01'$$, :'ben', :'casey'),
-  '%permission denied%', 'refused: an agent still cannot write a teacher check');
-select pg_temp.refuses_with('salty_tools_teacher', :'casey', pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'casey'),
-  '%refused%', 'refused: a teacher cannot record a check as a peer');
+  format($$insert into mastery_check (student_person_id, objective_id, level, checked_by) values (%L, %L, 'proficient', %L)$$,
+         :'ben', (select id from objective where code = 'CSP-01'), :'casey'),
+  'permission denied%', 'an agent still cannot write a teacher check');
+select pg_temp.refuses_with('salty_tools_teacher', :'casey', pg_temp.rpc(:'ben', 'CSP-01'),
+  'permission denied%', 'a teacher cannot call record_peer_check');
 
--- The trigger holds for the owner too (the rule is in the database, not in app code).
-do $$
-begin
-  insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_by_role)
-  select '5a000000-0000-4000-8000-000000000006', id, 'extending', '5a000000-0000-4000-8000-000000000005', 'peer'
-  from objective where code = 'CSP-01';
-  raise exception 'FAILED: owner inserted a peer check at extending';
-exception when raise_exception then
-  if sqlerrm like 'FAILED%' then raise; end if;
-  raise notice 'ok: the trigger refuses an invalid peer check even for the owner';
-end $$;
-select pg_temp.check(not has_function_privilege('salty_tools_student', 'peer_check_refusal(uuid, uuid, uuid, mastery_level)', 'execute')
-                     and not has_function_privilege('salty_agent', 'peer_check_refusal(uuid, uuid, uuid, mastery_level)', 'execute'),
-  'peer_check_refusal() (answers about anyone) is owner-only');
+-- ---------------------------------------------------------------- the rule, as the owner sees it
+select pg_temp.owner_refused(pg_temp.peer(:'ben', 'TF-01', 'proficient', :'mateo'),
+  '%must hold extending%', 'owner sees the reason: checker only proficient');
+select pg_temp.owner_refused(pg_temp.peer(:'mateo', 'CSP-01', 'proficient', :'iris'),
+  '%both be in the objective''s course%', 'owner sees the reason: another course');
+select pg_temp.owner_refused(pg_temp.peer(:'iris', 'CSP-01', 'proficient', :'iris'),
+  '%cannot check themselves%', 'owner sees the reason: checking themselves');
+select pg_temp.owner_refused(pg_temp.peer(:'ben', 'CSP-01', 'extending', :'iris'),
+  '%proficient only%', 'owner sees the reason: a peer issuing extending');
+select pg_temp.owner_refused(pg_temp.peer(:'ben', 'CSP-01', 'developing', :'iris'),
+  '%proficient only%', 'owner sees the reason: a peer issuing a lower level');
+select pg_temp.owner_refused(
+  format($$insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_by_role, ai_condition)
+           values (%L, %L, 'proficient', %L, 'peer', 'ai_on')$$, :'ben', (select id from objective where code = 'CSP-01'), :'iris'),
+  '%mastery_check_peer_shape%', 'a peer check must be AI-off (constraint)');
 
--- ---------------------------------------------------------------- teacher checks unchanged
-select pg_temp.allows_as('salty_tools_teacher', :'casey',
-  -- One test transaction shares now(); the later timestamp stands in for "the next class".
-  format($$insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_at)
-           select %L, id, 'extending', %L, now() + interval '1 day' from objective where code = 'CSP-01'$$, :'ben', :'casey'),
-  'a teacher still confirms extending');
-select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben',
-  'select checked_by_role || '':'' || level from current_mastery where objective_id = (select id from objective where code = ''CSP-01'')')
-  = 'teacher:extending',
-  'the teacher''s extending replaces the peer''s proficient as current');
--- Now Ben holds extending and can check Iris? Iris is already extending; a peer check would lower her,
--- which the rule allows (open question for Seno). Ben checks a fresh classmate in TF instead.
-insert into mastery_check (student_person_id, objective_id, level, checked_by)
-select :'ben', id, 'extending', :'casey' from objective where code = 'TF-02';
-select pg_temp.allows_as('salty_tools_student', :'ben', pg_temp.peer(:'mateo', 'TF-02', 'developing', :'ben'),
-  'a student who reached extending (from a teacher) may then check a classmate');
+-- ---------------------------------------------------------------- a new Extending (from a teacher) can check
+select pg_temp.teacher_check(:'ben', 'TF-02', 'extending', interval '-1 hour');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben', pg_temp.rpc(:'mateo', 'TF-02')) is not null
+                     and pg_temp.as_text('salty_tools_student', :'mateo',
+                       'select checked_by_role || '':'' || level from current_mastery where objective_id = (select id from objective where code = ''TF-02'')')
+                       = 'peer:proficient',
+  'a student who reached extending (from a teacher) may then certify a classmate');
 
 rollback;
