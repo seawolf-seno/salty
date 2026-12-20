@@ -43,7 +43,8 @@ pacifica-tools must connect as a tools login role and `set local salty.person_id
   owner-only; practice_answer only for reviewed items in the student's course; is_active_student
   for the student role only. Ten smaller review items are open (docs/decisions.md in the workspace).
 - 2026-12-20 (day task 12, branch overnight/2026-12-20-12-salty-peer-checkers, not merged): migration 0008
-  peer checkers. `mastery_check.checked_by_role` (teacher | peer); a trigger and a student insert policy
-  allow a peer check only when the checker currently holds Extending on the objective, both students are in
-  its course, checker != student, both allow mastery, level <= Proficient. tests/peer_checkers.sql: 28 checks;
-  all earlier tests pass. Fictional data, throwaway DB only. Open: the Proficient cap and others in NIGHT_REPORT.md.
+  peer checkers. `mastery_check.checked_by_role` (teacher | peer). Students record a peer check only through
+  `record_peer_check()` (no INSERT): allowed when the checker currently holds Extending on the objective, both
+  are in its course, checker != student, both allow mastery; level fixed at Proficient, AI off; any refusal is
+  one generic error (privacy review fixes B1/B2). A peer check never lowers `current_mastery`.
+  tests/peer_checkers.sql: 39 checks; all earlier tests pass. Fictional data, throwaway DB only.

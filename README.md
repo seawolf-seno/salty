@@ -19,14 +19,14 @@ invented (`is_sample = true`). Real records never go in git.
 | `migrations/0003_approval_owner.sql` | Approval items and agent runs record whose they are; only the owner decides |
 | `migrations/0004_roles_rls.sql` | Database roles, `current_person_id()`, row-level security on every table, owner-only guards |
 | `migrations/0005_five_levels_objective_details.sql` | Beginning level; objective title, unit, tags, week, idea, review, level descriptors |
-| `migrations/0008_peer_checkers.sql` | Peer checks: a student holding Extending may certify a classmate in the course, up to Proficient |
+| `migrations/0008_peer_checkers.sql` | Peer checks: a student holding Extending may certify a classmate in the course at Proficient, through `record_peer_check()` |
 | `fixtures/01_people_classes.sql` | Six fictional students, their families, two staff, five spring 2027 courses, mixed consent |
 | `fixtures/02_mastery_body.sql` | 30 placeholder objectives, mastery checks, practice, 10 moments, service, modes, AI level 0 for everyone |
 | `tests/consent_gate.sql` | Consent gate and guard tests (28 checks) |
 | `tests/v02_mastery_studentos.sql` | Mastery, AI ladder, Locker pointer, mode and approval rules (22 checks) |
 | `tests/approval_owner.sql` | Approval items need an owner; only the owner decides (3 checks) |
 | `tests/rls.sql` | Roles and row-level security, run as each role with a person id |
-| `tests/peer_checkers.sql` | Peer checks: the allowed case and each refusal, as each role (28 checks) |
+| `tests/peer_checkers.sql` | Peer checks: the allowed case and each refusal, as each role (39 checks) |
 | `scripts/import_objectives.py` | Loads OmaMastery `plan.toml` course maps into `objective` (upsert by course + code); `make import-drafts` loads the spring 2027 maps |
 | `scripts/migrate.sh` | Applies numbered migrations once each, tracked in `schema_migrations` |
 
@@ -48,7 +48,9 @@ for that purpose is `granted`, not revoked and not expired. Other guards in the 
 
 v0.2 guards: only staff issue mastery levels (five: not yet, beginning, developing, proficient, extending; 0005),
 except a peer check (0008): a student who currently holds Extending on an objective may certify a
-classmate in the same course, never themselves, at most Proficient, with mastery consent on both sides; `ai_level` stays 0 while `student_ai_enabled` is off
+classmate in the same course at Proficient (AI off), never themselves, with mastery consent on both sides.
+A peer check never lowers a level: `current_mastery` ignores it unless it is above the student's
+latest teacher level; `ai_level` stays 0 while `student_ai_enabled` is off
 (flag changes are audited); Locker pointers never carry `private` notes; approved items record who
 approved them; Frontier projects name a beneficiary.
 
@@ -62,8 +64,13 @@ Four NOLOGIN group roles. Each caller connects as its own login role that is a m
 |---|---|---|
 | `salty_owner` | migrations | everything; owns every table, view and function |
 | `salty_tools_teacher` | pacifica-tools, teacher caller | own sections' students and their parents; writes as themselves |
-| `salty_tools_student` | pacifica-tools, student caller | only rows where they are the subject; classmates' names; writes peer checks only (0008) |
+| `salty_tools_student` | pacifica-tools, student caller | only rows where they are the subject; classmates' names; records peer checks only through `record_peer_check()` (0008) |
 | `salty_agent` | night and scheduled agents | like the teacher it acts for, only students who allow `ai_processing`; never writes `mastery_check` |
+
+Peer checks (0008): students have no INSERT on `mastery_check`. pacifica-tools must call
+`select record_peer_check(student, objective, evidence)`, which returns the new check's id. Don't use
+`INSERT ... RETURNING`: the checker can't read the row back. Every refusal is the same error,
+`peer check refused`, so it says nothing about the classmate.
 
 Per transaction the caller sets who it acts for:
 
