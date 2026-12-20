@@ -1,180 +1,99 @@
-# Night report: 05-salty-roles-rls (2026-12-18)
+# Night report: 12-salty-peer-checkers (day run, 2026-12-20)
 
-Branch `overnight/2026-12-18-05-salty-roles-rls`. Not pushed, not merged, not deployed. Fictional
-data only. `salty_dev` was not touched; every run used `make test`'s throwaway database.
+Branch `overnight/2026-12-20-12-salty-peer-checkers`, from salty `main` (bc8dc6c). Not pushed, not
+merged. Fictional data only; every test ran in a throwaway database. salty_dev was not touched.
+No AI on this path. (This replaces task 05's report on this branch; that one is in git history at 3fffd7b.)
 
 ## What I did
 
-1. **`migrations/0004_roles_rls.sql`** (0001–0003 not edited):
-   - **Roles.** `salty_owner`, `salty_tools_teacher`, `salty_tools_student`, `salty_agent`, all NOLOGIN
-     group roles, created only if missing (roles are cluster-wide). No login roles or passwords were
-     created; that is a secrets step for a human (see below).
-   - **Ownership.** Every table, view, function and enum in `public` and `restricted` now belongs to
-     `salty_owner`, plus the `restricted` schema. Extension objects (pgcrypto) are left alone.
-   - **PUBLIC revoked.** All table privileges, EXECUTE on every Salty function, and USAGE on schema
-     `public` are revoked from PUBLIC. The three tools roles get USAGE on `public` and nothing in
-     `restricted`. Default privileges for `salty_owner` revoke function EXECUTE and table access from
-     PUBLIC for future objects.
-   - **Session identity.** `current_person_id()` reads `salty.person_id`. Unset or empty returns null,
-     and every policy then returns nothing. A malformed id raises an error.
-   - **The gate sees everything.** `consent_allows`, `pilot_is_open`, `flag_enabled` and `is_staff` are
-     now SECURITY DEFINER (with a fixed search_path), so RLS can never hide a newer denial from the gate.
-   - **RLS on every table** in `public` and `restricted`. A table with no policy for a role returns
-     nothing to that role. Policies follow the records table in next-72h.md. Each per-student read
-     calls `consent_allows(subject, purpose)` inside the policy:
-     | Records | Purpose checked |
-     |---|---|
-     | `mastery_check`, `current_mastery`, `practice_attempt`, `ai_level` | `mastery` |
-     | `moment`, `observation`, `gift_observation`, `service_commitment` | `moments` |
-     | `locker_ref`, `reflection` | `locker_sync` |
-     | anything read by `salty_agent` about a student | the above **and** `ai_processing` |
-     | `person`, `section_roster`, `consent_grant`, households | the pilot half of the gate (`in_record`): a real person is invisible while the pilot is closed |
-   - **Student:** only rows where they are the subject. Moments only with `visible_to_student`.
-     Observations only with `visibility = 'student'`. Gifts only once affirmed. Names only
-     (column privilege) for self, classmates and their section teachers. No `answer_key` column
-     (column privilege). `practice_answer(item)` returns the key only after their own attempt.
-     Updating attempts is limited to `attempted_at` and `correct`.
-   - **Teacher:** students on active rosters of sections where `section.teacher_person_id` is the
-     caller (and the caller is staff). Course records (mastery, practice, AI level) only in the course
-     where they teach that student. Writes only as themselves: `checked_by`, `author_person_id`,
-     `observer_person_id` and `set_by` must equal the caller. Approval items and agent runs are the
-     caller's own only.
-   - **Agent:** same scope as the teacher it acts for, plus `ai_processing`. No grant on
-     `mastery_check` insert. Cannot author moments, decide approvals or read consent rows or contact
-     details. Can queue `approval_item` rows (pending only, owned by its teacher), propose gifts
-     (`proposed_by = 'body_agent'`, unaffirmed) and schedule practice.
-   - **Owner only:** no tools role is granted writes on `pilot_setting` or `platform_flag`, or insert on
-     `person`. Triggers (`require_salty_owner`, `require_owner_for_sample`) also refuse non-owners even
-     if a stray grant and policy are added later. The tests prove this.
-   - **Added for pacifica-tools** (from reading its code, without editing it):
-     `start_agent_run(...)` and `finish_agent_run(...)` (SECURITY DEFINER; write only the caller's own
-     run, stamped with `current_person_id()`), and `is_active_student(uuid)` (the student twin of
-     `is_staff`, for its startup check).
-   - Views `current_mastery` and `current_section_mode` are now `security_invoker`, so RLS applies
-     through them. Without this they would have bypassed RLS.
-2. **`tests/rls.sql`**: 93 checks. Each check switches to a role with `set local role` and
-   `salty.person_id`, the same way pacifica-tools will.
-3. README (new "Roles and row-level security" section; trust-auth warning) and CLAUDE.md (header and status log).
+One migration, `migrations/0008_peer_checkers.sql`:
 
-Commits: `cb6c0bb`, `7c1c12c`, `631845f`, `200dd8e`, plus this report.
+1. `mastery_check.checked_by_role` text, `'teacher' | 'peer'`, default `'teacher'`. The 10 existing
+   fixture rows are teacher checks.
+2. The rule, enforced by a trigger (`require_valid_checker`, replacing 0002's `require_staff_checker`).
+   A peer check is allowed only when all hold:
+   - the checker is not the student;
+   - both are on an active roster (not dropped, section not archived) of a section of the
+     objective's course (same course, any section);
+   - the checker's current level on that objective (newest check) is Extending;
+   - both allow `mastery` (`consent_allows`, which also needs both in the record: not archived,
+     pilot open or a sample);
+   - the level is at most Proficient.
+   Teacher checks still need a staff checker. The trigger applies to every caller, the owner too.
+   The rule lives in one owner-only function, `peer_check_refusal(checker, student, objective, level)`,
+   which returns the reason or null.
+3. RLS: `salty_tools_student` gets insert on mastery_check, column by column (not `checked_at`,
+   so a peer check can't be dated ahead of or behind a teacher's), and the policy
+   `mastery_peer_insert` requires `checked_by = current_person_id()`, `checked_by_role = 'peer'`,
+   not themselves, level <= proficient, and `peer_may_check(student, objective, level)` (the same
+   rule with the caller as checker). `mastery_teacher_insert` now also requires
+   `checked_by_role = 'teacher'`. Reads are unchanged: teachers see every check for students they
+   teach in that course (peer checks included); the checked student sees their own.
+4. Agents still have no insert grant on mastery_check (tested again here, and rls.sql still has its test).
+5. `current_mastery` gains `checked_by_role` as its last column (`security_invoker` kept).
 
-## How I checked it
+Why the cap at Proficient (also in the migration comment): a peer holding Extending can fairly
+confirm the fundamental (done in front of them, unaided, AI off). Judging that someone has gone
+*beyond* the objective is the teacher's call. The cap also stops a chain where each new Extending
+student certifies the next, so every Extending in the record, and so every peer checker, traces
+back to a teacher.
 
-`make test` (fresh throwaway database: migrate 0001–0004, load both fixtures, run every test). Last run:
+Also: README rows for 0005 (was missing) and 0008, tests/peer_checkers.sql listed, a status log line in CLAUDE.md.
+
+## Tests
+
+`tests/peer_checkers.sql`, 28 checks. Allowed: Iris (Extending on CSP-01) certifies Ben at Proficient in
+AP CSP; it's stored as `peer`; Ben sees it in `current_mastery`; Casey sees it; Iris can't read Ben's
+checks. Refused, each matched on its error message: checker only Proficient (Mateo, TF-01); student in
+another course (Mateo not in AP CSP); checking themselves; issuing Extending; checked student's
+mastery denied; checker's mastery denied; checker dropped the course; a student naming a classmate as
+checker; a student recording a teacher check (as themselves or in Casey's name); a dated peer check;
+student update; agent insert (as Casey, as Iris, and a teacher check); teacher recording a peer check;
+the owner inserting an invalid peer check (trigger). Also: `peer_check_refusal()` is not executable by
+tools roles; a teacher still confirms Extending; a student who reaches Extending can then check a classmate.
+
+Commands, run from the worktree:
 
 ```
+make test     # exit 0
 PASS tests/approval_owner.sql          3 checks
-PASS tests/consent_gate.sql           28 checks
-PASS tests/rls.sql                    93 checks
-PASS tests/v02_mastery_studentos.sql  22 checks
-PASS tests/import_objectives.sh        4 checks
+PASS tests/consent_gate.sql           28
+PASS tests/five_levels.sql             4
+PASS tests/peer_checkers.sql          28   (new)
+PASS tests/rls.sql                   104
+PASS tests/v02_mastery_studentos.sql  22
+PASS tests/import_objectives.sh        6
 ```
 
-All 50 earlier checks (28 + 22) pass unchanged. The checks the task asked for are in `tests/rls.sql`:
-- Student A cannot read student B: mastery, current_mastery, practice, Locker pointers, reflections,
-  AI level, consent and moments. Mateo sees 3 people (himself, Ben, Casey), never Iris.
-- A teacher cannot read a student outside their sections. Dana has no sections and sees nothing.
-  Given one ACS section with Iris, Dana sees Iris's ACS check but not her AP CSP check, and never
-  sees Mateo or Ben.
-- The agent cannot write `mastery_check`. It reads only Mateo (Iris denied ai_processing; Ben's
-  grant was revoked).
-- No role but the owner can open the pilot or turn on `student_ai_enabled`. This holds for all three
-  tools roles, and still holds after a stray grant and an open policy are added. `salty_owner` can
-  flip the flag back and forth.
-- With the pilot closed, a non-sample person returns nothing for teacher or student (contract test 4).
-  This holds even with consent and a roster row.
-
-A real gap the tests caught: at first, a non-sample student could still see classmates' and
-teachers' names while the pilot was closed. Fixed: student-side helpers now require the caller
-to be in the record too.
-
-## Ambiguities: where I picked the stricter reading
-
-1. Course-scoped records (mastery, practice, AI level) are visible only to the teacher who teaches
-   that student **in that course**, not to every teacher of the student.
-2. Agents need `ai_processing` consent on top of the table's purpose, because an agent sends what it
-   reads to a model.
-3. Rows with no purpose of their own (person, roster, consent rows, households) get only the pilot
-   half of the gate, not a purpose. Otherwise rosters would vanish for students without a
-   particular consent.
-4. `service_commitment` uses the `moments` purpose (the Body); there is no service-specific purpose.
-5. Student-visible observations: only `visibility = 'student'` (`family` is not treated as visible to the student).
-6. Students see only practice items with `reviewed_by` set (agent-made items need a human review first).
-7. No update or delete of `mastery_check` for any tools role; a check is an event.
-8. Students insert and update their Locker pointers but cannot delete them. They update projects
-   they belong to but cannot create projects or change members.
-9. Agents read objectives but don't write them. They read no consent rows (they call `consent_allows`).
-10. Students can see their section teachers' names. The contract says "classmates' names only";
-    I read that as protecting students and allowed teacher names because `get_my_today` needs them.
-11. A student's own rows also need consent (e.g. no `mastery` consent means the student sees no
-    levels of their own; the gateway then reads AI level 0). This is the "applies for both" reading.
-12. Tables not in the contract's records table get no grant at all: grades, enrollment, tiers,
-    v0.1 formation, admissions, aid, alumni, governance, `restricted.*` and `audit_event`. Tools can
-    *append* to `access_log` as themselves but cannot read it.
-
-One place I chose **less** strict, to match pacifica-tools' privacy-reviewed design: agents can read
-parents' **first names** and household language (for `draft_family_update`) for students who allow
-ai_processing. They still get no email or phone.
-
-## What pacifica-tools must change to adopt the roles (follow-up task; I did not edit that repo)
-
-Today it connects as the superuser (`DATABASE_URL=postgres://localhost/salty_dev`), which bypasses all of this.
-
-1. **One login role per caller type**, each a member of exactly one group role:
-   `pacifica_teacher` → `salty_tools_teacher`, `pacifica_student` → `salty_tools_student`,
-   `pacifica_agent` → `salty_agent`. A human creates them with passwords from `pass`, for example
-   `create role pacifica_teacher login password '…' in role salty_tools_teacher;`. They must not be
-   superuser, must not own tables, must not have BYPASSRLS. Pick the URL by `caller.role` in
-   `src/db.ts` (`makePool`), e.g. `SALTY_URL_TEACHER` / `SALTY_URL_STUDENT` / `SALTY_URL_AGENT`.
-2. **Set the person id in every transaction**, right after `begin` in `src/tool.ts` `callTool`:
-   `select set_config('salty.person_id', $1, true)` with `caller.personId`. Use `set_config(..., true)`
-   because `set local` cannot take a bind parameter. Never set it at session level on a pooled
-   connection.
-3. **agent_run logging** (`src/tool.ts` lines ~74–81 and ~102) currently runs on the pool outside a
-   transaction. Students have no `agent_run` grant, and agents and teachers would fail the
-   `acting_for_person_id = current_person_id()` check. Replace these with short transactions
-   (`begin; select set_config('salty.person_id', $1, true); select start_agent_run(agent, caller_role, model, tool, purpose); commit;`),
-   then `finish_agent_run(run_id, ok, summary)` the same way. Refine the purpose with
-   `finish_agent_run(run_id, null, null, purpose)`.
-4. **`log_practice_attempt`** (`src/tools/student.ts` ~190) selects `i.answer_key` as the student.
-   That column is now refused. Instead: record the attempt (`attempted_at = now()`) first, then
-   `select practice_answer($1)`, compare, and `update practice_attempt set correct = …`. All of this
-   stays in the same transaction.
-5. **`verifyCaller`** (`src/gate.ts` ~76) reads `person`, `role_assignment` and `section_roster`
-   with no person id set. Use `select is_active_student($1)` for students (`is_staff` already works).
-6. **Test setup** (`test/globalSetup.ts`, `test/helpers.ts`): create the three login roles in the
-   test cluster (no password needed under local trust), and run tools as them, not as the admin
-   connection. Keep using the admin connection only for fixtures and setup.
-7. **Expect fewer rows, not errors**, where RLS filters (e.g. a student outside the teacher's sections
-   now simply isn't there). The tool-level checks (`teaches`, `allowedFor`) can stay as a second layer
-   and for clear refusal messages. RLS is the floor; tools may be stricter (e.g. its
-   `requireAiConsent` for cloud models on the teacher role).
-8. Students see only reviewed practice items. Agent-made items need `reviewed_by` before
-   `get_my_today` shows them.
+Two test-writing bugs I hit and fixed (not schema bugs). First, an `insert ... select from objective`
+run as a student who had dropped the course inserted zero rows, because RLS hid the objective, so the
+check "passed". The helper now looks up the id first and inserts one VALUES row. Second, two checks in
+one transaction share `now()`, so "newest" fell to uuid order. The test now dates the teacher's check
+a day later.
 
 ## Not done
 
-- `salty_dev` not migrated (night rule: throwaway databases only). Run `make migrate` after review.
-  The migration only adds things, and it ran cleanly on a fresh database with fixtures loaded
-  after it. It has not been run against a database that already holds rows.
-- No login roles or passwords created (secrets).
-- `access_rule` (v0.1 table) is not used; the policies are code. It could be dropped or turned into
-  documentation later.
-- pacifica-tools not changed (as instructed).
-- Workspace `docs/log.md` and `docs/repos.md` not updated: they live outside this worktree.
-- The README now says new migrations should `set local role salty_owner` so new objects belong to
-  the owner. 0004 itself runs as the superuser and then transfers ownership.
+- No pacifica-tools tool for peer checks (other repo). It must send `checked_by_role = 'peer'` and
+  must not use `insert ... returning`: the checker has no select policy on the row they wrote.
+- Migrations 0006 and 0007 are on sibling branches. 0008 touches only mastery_check, the
+  current_mastery view, the teacher insert policy and new functions. If 0006/0007 also change
+  `current_mastery` or `mastery_teacher_insert`, re-run `make test` after merging all three.
+  This NIGHT_REPORT.md will conflict with theirs on merge; keep whichever you like.
 
 ## Questions for Seno
 
-1. **Teacher role + Claude Code = cloud model.** RLS does not require `ai_processing` for
-   `salty_tools_teacher`, because deterministic teacher clients (an OmaMastery teacher view) should
-   not need it. pacifica-tools still requires it when the model is cloud. Should Claude Code sessions
-   connect as `salty_agent` instead, or as a fourth role (`salty_tools_teacher_ai`), so the database
-   enforces that too? I'd lean towards a fourth role.
-2. Is `moments` the right consent purpose for service commitments, or should there be a `service` purpose?
-3. Should students see their own records when the matching consent is missing (ambiguity 11), or is
-   their own data always theirs to see?
-4. Should students see observations marked `family` as well as `student`?
-5. Agents reading parents' first names for family-update drafts: OK, or should drafts say
-   "Dear family" and agents read no parent rows at all?
+1. **The cap.** Peers issue at most Proficient, and a teacher confirms Extending. Keep it, or let
+   peers issue Extending with a teacher co-sign?
+2. **Can a peer lower a level?** As written, a peer check becomes the student's current level, so a
+   peer could record Developing for a student a teacher had at Extending. Allow it, refuse a peer
+   level below the student's current one, or keep peer checks out of `current_mastery`?
+3. **AI-off.** Should peer checks have to be `ai_condition = 'ai_off'` (in person, like Fundamentals)?
+   Not enforced yet.
+4. **A small consent leak.** A student who holds Extending can learn from a refusal that a classmate in
+   the course lacks mastery consent. The message doesn't say whose consent is missing, but the
+   checker knows their own. Acceptable, or should every refusal read the same?
+5. **Should the checker see the checks they issued** (for example, "checks I gave" in StudentOS)? Not
+   allowed now.
+6. **Same section or same course?** I used same course (any section). Say if it should be the same section.
+7. Pre-existing, not changed: teachers can still set `checked_at` on their own checks (a check could be
+   dated ahead of later ones). Restrict to now() as for students?
