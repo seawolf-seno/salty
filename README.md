@@ -30,7 +30,7 @@ invented (`is_sample = true`). Real records never go in git.
 | `tests/approval_owner.sql` | Approval items need an owner; only the owner decides (3 checks) |
 | `tests/rls.sql` | Roles and row-level security, run as each role with a person id |
 | `tests/peer_checkers.sql` | Peer checks: the allowed case and each refusal, as each role (48 checks) |
-| `tests/peer_suspension.sql` | Peer-check strikes: durations, year reset, voiding, who may flag and retract, reads, privacy-review fixes (81 checks) |
+| `tests/peer_suspension.sql` | Peer-check strikes: durations, year reset, voiding, who may flag and retract, reads, review fixes (94 checks) |
 | `tests/rls_followups.sql` | The eight 0006 follow-ups, one section each, plus a catalog check that every table has RLS and no function is executable by PUBLIC (49 checks) |
 | `tests/calendar.sql`, `tests/import_calendar.sh` | School calendar and its importer, against the fictional `tests/data/schedule.toml` |
 | `scripts/import_calendar.py` | Loads OmaMastery's `schedule.toml` (first/last day, A/B days, bells, Friday letters, days off); `make import-calendar` |
@@ -96,8 +96,12 @@ model can call**: only a human-only CLI, or an `approval_item` that a human deci
   If it is not null, tell the student plainly: "You can record peer checks again on <date + 1>" (after
   a third strike: next school year), and show `select * from my_peer_check_strikes()` (number, date,
   the teacher's note, the flagging teacher's name). Otherwise show "not recorded; ask your teacher".
-- A flag on a check recorded before the checker's current suspension began attaches to the strike behind
-  it (recorded, no new number, no extra time): one incident doesn't escalate in one sitting.
+- One incident counts once. A flag on a check recorded before the checker's most recent counted strike
+  that school year was flagged attaches to that strike's incident, even if its suspension is over
+  (recorded, no new number, no extra time). Retracting an incident's first strike hands the count to the
+  next strike attached to it.
+- `flag_peer_check_abuse` refuses to run unless the transaction is READ COMMITTED (the default): its
+  advisory lock on the checker only serializes flags at that level.
 - A flag fails closed when the classmate has left the course or withdrawn mastery consent (the teacher
   can't see the check either). Dates are the school's (`school_today()`, America/Los_Angeles).
 - `peer_check_suspended_until(person)` is the last day of the suspension (inclusive), for yourself or

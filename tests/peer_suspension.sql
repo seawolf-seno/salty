@@ -309,9 +309,17 @@ select pg_temp.refuses_with('salty_tools_teacher', :'dana', format('select retra
   'strike retraction refused', 'a teacher who neither flagged nor teaches the checker cannot retract');
 select pg_temp.refuses_with('salty_tools_teacher', :'robin', format('select retract_peer_check_strike(%L, '''')', :'s1'),
   'a note%required', 'retraction needs a note');
+select (select id from peer_check_strike where mastery_check_id = :'chka') as sa \gset
 select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'robin',
-                       format('select coalesce(retract_peer_check_strike(%L, ''Iris was checking a different objective; my mistake.'')::text, ''none'')', :'s1')) = 'none',
-  'a teacher of the checker (not the flagger) retracts; the suspension recomputes to none');
+                       format('select coalesce(retract_peer_check_strike(%L, ''Iris was checking a different objective; my mistake.'')::text, ''none'')', :'s1'))
+                     = (school_today() + 6)::text,
+  'R1: retracting the first strike of an incident hands the count to the strike attached to it (still suspended)');
+select pg_temp.check((select string_agg(strike_id::text || ':' || strike_number, ',') from peer_check_strike_terms(:'iris', school_today()))
+                     = :'sa' || ':1',
+  'R1: exactly one counted strike remains, the attached one, as strike 1');
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey',
+                       format('select coalesce(retract_peer_check_strike(%L, ''Same mistake.'')::text, ''none'')', :'sa')) = 'none',
+  'retracting that one too: the suspension recomputes to none');
 select pg_temp.check((select retracted_at is not null and retracted_by = :'robin' from peer_check_strike where id = :'s1')
                      and (select count(*) from peer_check_strike) = 2,
   'the retraction is recorded; the strikes are kept');
@@ -332,9 +340,48 @@ select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', format('sel
 -- The flagging teacher can retract too (a second flag, retracted by Casey).
 select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', pg_temp.flag_sql(pg_temp.last_check(), 'Second look.')) like '1|%',
   'a new flag after a retraction is strike 1 again');
-select (select id from peer_check_strike where retracted_at is null and attached_to is null) as s2 \gset
+select (select id from peer_check_strike where retracted_at is null) as s2 \gset
 select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', format('select coalesce(retract_peer_check_strike(%L, ''Wrong student.'')::text, ''none'')', :'s2')) = 'none',
   'the flagging teacher retracts their own strike');
+
+-- ---------------------------------------------------------------- R2: an incident found after its suspension ended
+-- Strike S was flagged 8 days ago (through today - 2). Check X was made 9 days ago, before S. Flagging X today
+-- attaches to S: no strike 2.
+select pg_temp.as_text('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01')) from generate_series(1, 2);
+create temp table r2 as
+  select id, row_number() over (order by id) as k from mastery_check
+  where checked_by = :'iris' and checked_by_role = 'peer' and voided_at is null
+    and id not in (select mastery_check_id from peer_check_strike);
+select (select id from r2 where k = 1) as r2x, (select id from r2 where k = 2) as r2y \gset
+update mastery_check set checked_at = now() - interval '9 days' where id = :'r2x';
+insert into peer_check_strike (id, checker_person_id, student_person_id, mastery_check_id, school_year_id, flagged_on, flagged_at, flagged_by, note)
+values ('5f000000-0000-4000-8000-0000000000a1', :'iris', :'ben', :'r2y',
+        (select id from school_year where school_today() between starts_on and ends_on),
+        school_today() - 8, now() - interval '8 days', :'casey', 'Fictional: strike S, eight days ago');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', format('select coalesce(peer_check_suspended_until(%L)::text, ''none'')', :'iris')) = 'none',
+  'fixture: strike S''s 7 days are over');
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', pg_temp.flag_sql(:'r2x', 'Found today: this one was the same afternoon as S.'))
+                     = '1|' || (school_today() - 2)::text,
+  'R2: a check made before strike 1, flagged after its suspension ended, attaches to strike 1');
+select pg_temp.check((select attached_to from peer_check_strike where mastery_check_id = :'r2x') = '5f000000-0000-4000-8000-0000000000a1'
+                     and (select count(*) from peer_check_strike_terms(:'iris', school_today())) = 1
+                     and pg_temp.as_text('salty_tools_student', :'iris', format('select coalesce(peer_check_suspended_until(%L)::text, ''none'')', :'iris')) = 'none',
+  'R2: no strike 2 and no new suspension');
+-- A check made after S was flagged is a new incident: strike 2.
+select pg_temp.as_text('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01'));
+select (select id from mastery_check where checked_by = :'iris' and checked_by_role = 'peer' and voided_at is null
+          and id not in (select mastery_check_id from peer_check_strike)) as r2z \gset
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', pg_temp.flag_sql(:'r2z', 'A new one, after S.'))
+                     = '2|' || (school_today() + 29)::text,
+  'R2: a check made after strike 1 was flagged counts as strike 2 (30 days from its flag)');
+select pg_temp.as_text('salty_tools_teacher', :'casey', format(
+  'select retract_peer_check_strike(id, ''Fictional: clean up.'') from peer_check_strike where checker_person_id = %L and retracted_at is null and attached_to is null and flagged_on = school_today()', :'iris'));
+select pg_temp.as_text('salty_tools_teacher', :'casey',
+  'select retract_peer_check_strike(''5f000000-0000-4000-8000-0000000000a1'', ''Fictional: clean up.'')');
+select pg_temp.as_text('salty_tools_teacher', :'casey', format(
+  'select retract_peer_check_strike(id, ''Fictional: clean up.'') from peer_check_strike where mastery_check_id = %L', :'r2x'));
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', format('select coalesce(peer_check_suspended_until(%L)::text, ''none'')', :'iris')) = 'none',
+  'fixture: R2 strikes retracted, Iris not suspended');
 
 -- ---------------------------------------------------------------- durations and the year reset (fixed dates)
 insert into school_year (id, label, starts_on, ends_on) values
@@ -382,4 +429,56 @@ select pg_temp.check(pg_temp.until('2041-01-14') = '2041-02-12' and pg_temp.unti
   'retraction recomputes: the old strike 3 is now strike 2 (30 days)');
 select pg_temp.check(pg_temp.until('2041-03-05') = '2041-06-01', 'the old strike 4 is now strike 3 (rest of the year)');
 
+-- ---------------------------------------------------------------- R1: one incident, three strikes, the first retracted
+select pg_temp.as_text('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01')) from generate_series(1, 3);
+create temp table r1 as
+  select id, row_number() over (order by id) as k from mastery_check
+  where checked_by = :'iris' and checked_by_role = 'peer' and voided_at is null
+    and id not in (select mastery_check_id from peer_check_strike);
+insert into school_year (id, label, starts_on, ends_on) values
+  ('3a000000-0000-4000-8000-0000000000e3', 'test 2042-43', '2042-08-18', '2043-06-02');
+insert into peer_check_strike (id, checker_person_id, student_person_id, mastery_check_id, school_year_id, flagged_on, flagged_at, flagged_by, note, attached_to)
+select ('5f000000-0000-4000-8000-0000000000b' || k)::uuid, :'iris', :'ben', id, '3a000000-0000-4000-8000-0000000000e3',
+       '2042-09-07'::date + k::int, '2042-09-07'::timestamptz + k * interval '1 day', :'casey', 'Fictional incident, part ' || k,
+       case when k > 1 then '5f000000-0000-4000-8000-0000000000b1'::uuid end
+from r1 order by k;
+select pg_temp.check(pg_temp.until('2042-09-08') = '2042-09-14'
+                     and (select count(*) from peer_check_strike_terms(:'iris', '2042-12-01') t
+                          join peer_check_strike k on k.id = t.strike_id where k.school_year_id = '3a000000-0000-4000-8000-0000000000e3') = 1,
+  'R1: A with B and C attached is one strike (7 days from A)');
+update peer_check_strike set retracted_at = now(), retracted_by = :'casey', retract_note = 'Fictional: A was in error.'
+where id = '5f000000-0000-4000-8000-0000000000b1';
+select pg_temp.check((select string_agg(t.strike_id::text || ':' || t.strike_number || ':' || t.suspended_through, ',')
+                      from peer_check_strike_terms(:'iris', '2042-12-01') t
+                      join peer_check_strike k on k.id = t.strike_id where k.school_year_id = '3a000000-0000-4000-8000-0000000000e3')
+                     = '5f000000-0000-4000-8000-0000000000b2:1:2042-09-15',
+  'R1: retract A with B and C attached: exactly one strike, B, 7 days from B''s flag');
+
+-- ---------------------------------------------------------------- R4: attached_to stays within one checker's incident
+select pg_temp.owner_refused(format($$insert into peer_check_strike (checker_person_id, student_person_id, mastery_check_id, school_year_id, flagged_on, flagged_by, note, attached_to)
+  values (%L, %L, (select id from mastery_check where checked_by_role = 'teacher' limit 1), '3a000000-0000-4000-8000-0000000000e3', '2042-09-20', %L, 'x',
+          '5f000000-0000-4000-8000-0000000000b2')$$, :'mateo', :'ben', :'casey'),
+  'attached_to must be the first strike%', 'R4: a strike cannot attach to another checker''s strike');
+select pg_temp.owner_refused(format($$insert into peer_check_strike (checker_person_id, student_person_id, mastery_check_id, school_year_id, flagged_on, flagged_by, note, attached_to)
+  values (%L, %L, (select id from mastery_check where checked_by_role = 'teacher' limit 1), '3a000000-0000-4000-8000-0000000000e3', '2042-09-20', %L, 'x',
+          '5f000000-0000-4000-8000-0000000000b2')$$, :'iris', :'ben', :'casey'),
+  'attached_to must be the first strike%', 'R4: a strike attaches only to the first strike of an incident');
+select pg_temp.owner_refused(format($$insert into peer_check_strike (checker_person_id, student_person_id, mastery_check_id, school_year_id, flagged_on, flagged_by, note, attached_to)
+  values (%L, %L, (select id from mastery_check where checked_by_role = 'teacher' limit 1), '3a000000-0000-4000-8000-0000000000e1', '2041-03-20', %L, 'x',
+          '5f000000-0000-4000-8000-0000000000b1')$$, :'iris', :'ben', :'casey'),
+  'attached_to must be the first strike%', 'R4: and only within the same school year');
+
+rollback;
+
+-- ---------------------------------------------------------------- R3: flags run only at read committed
+begin isolation level repeatable read;
+set local role salty_tools_teacher;
+select set_config('salty.person_id', '7a000000-0000-4000-8000-000000000001', true);
+do $$ begin
+  perform flag_peer_check_abuse(gen_random_uuid(), 'at repeatable read');
+  raise exception 'FAILED: a flag ran at repeatable read';
+exception when others then
+  if sqlerrm not like '%must run at read committed%' then raise exception 'FAILED: R3 refused for another reason: %', sqlerrm; end if;
+  raise notice 'ok: R3: flag_peer_check_abuse refuses to run at repeatable read';
+end $$;
 rollback;

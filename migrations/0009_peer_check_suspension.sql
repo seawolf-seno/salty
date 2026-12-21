@@ -22,9 +22,14 @@
 --    Monday, back the next Monday). Strike 2: 30 days. Strike 3 or more: through the school year's
 --    last day. A strike's number is its place among the checker's counted strikes that year, so it
 --    is computed, not stored; retracting one renumbers the rest.
---    One incident does not escalate in one sitting: a flag on a check recorded before the checker's
---    current suspension began attaches to the strike behind that suspension (recorded and linked in
---    attached_to; it gets no number and adds no time). Open for Seno.
+--    One incident does not escalate: a flag on a check recorded before the checker's most recent
+--    counted strike that school year was flagged attaches to that strike's incident, whether or not
+--    its suspension is still running (recorded and linked in attached_to, which always points at the
+--    incident's first strike; it gets no number and adds no time). An incident counts once: as its
+--    earliest unretracted strike, so retracting the first strike of an incident hands the count to
+--    the next one attached to it, and abuse found later is not erased with it. Open for Seno.
+--    Flags must run at READ COMMITTED (the default): the advisory lock that serializes flags on one
+--    checker only helps if the statements after it see the other flag's commit.
 --    "Today" is the school's date (school_today(), America/Los_Angeles), whatever the session's
 --    TimeZone. peer_check_suspended_until(person) is the last day of the suspension (inclusive), or
 --    null when the person is not suspended. The privilege returns the day after.
@@ -99,7 +104,7 @@ create table peer_check_strike (
   flagged_at timestamptz not null default now(),
   flagged_by uuid not null references person(id),
   note text not null check (btrim(note) <> '' and length(note) <= 2000),
-  attached_to uuid references peer_check_strike(id),          -- same incident as a strike already suspending
+  attached_to uuid references peer_check_strike(id),          -- the incident's first strike (same checker, same year)
   retracted_at timestamptz,
   retracted_by uuid references person(id),
   retract_note text check (retract_note is null or (btrim(retract_note) <> '' and length(retract_note) <= 2000)),
@@ -112,7 +117,23 @@ alter table peer_check_strike enable row level security;
 comment on table peer_check_strike is
   'A teacher''s finding that a student abused peer checks (0009). Never deleted; retraction is recorded. '
   'Strike numbers and suspensions are computed per school year by peer_check_suspended_until(). '
-  'attached_to: flagged during a suspension for a check made before it; counted with that strike, not on its own.';
+  'attached_to: the first strike of the same incident (a check made before that incident was flagged); '
+  'an incident counts once, as its earliest unretracted strike.';
+
+-- attached_to points at the first strike of an incident by the same checker in the same school year.
+create function peer_check_strike_attach_ok() returns trigger
+language plpgsql set search_path = public, pg_temp as $$
+begin
+  if new.attached_to is not null and not exists (
+       select 1 from peer_check_strike h
+       where h.id = new.attached_to and h.attached_to is null
+         and h.checker_person_id = new.checker_person_id and h.school_year_id = new.school_year_id) then
+    raise exception 'attached_to must be the first strike of an incident by the same checker in the same school year';
+  end if;
+  return new;
+end $$;
+create trigger peer_check_strike_attach_ok before insert on peer_check_strike
+  for each row execute function peer_check_strike_attach_ok();
 
 -- Strikes are audited: no delete, and the only change is a one-time retraction. Applies to the owner too.
 create function peer_check_strike_guard() returns trigger
@@ -137,8 +158,9 @@ create trigger peer_check_strike_no_truncate before truncate on peer_check_strik
   for each statement execute function peer_check_strike_no_truncate();
 
 -- ======================================================= suspension (computed)
--- Each counted strike (unretracted, not attached) flagged on or before p_today, numbered within its
--- school year, and the last day it keeps the checker suspended. Owner-only (any person, any date).
+-- Each counted strike flagged on or before p_today, numbered within its school year, and the last
+-- day it keeps the checker suspended. An incident (a first strike and those attached to it) counts
+-- once, as its earliest unretracted strike. Owner-only (any person, any date).
 create function peer_check_strike_terms(p_person uuid, p_today date)
 returns table (strike_id uuid, strike_number int, suspended_through date)
 language sql stable security definer set search_path = public, pg_temp as $$
@@ -147,9 +169,10 @@ language sql stable security definer set search_path = public, pg_temp as $$
               when s.n = 2 then s.flagged_on + 29
               else y.ends_on end
   from (select k.*, row_number() over (partition by k.school_year_id order by k.flagged_at, k.id) as n
-        from peer_check_strike k
-        where k.checker_person_id = p_person and k.retracted_at is null and k.attached_to is null
-          and k.flagged_on <= p_today) s
+        from (select distinct on (coalesce(i.attached_to, i.id)) i.*
+              from peer_check_strike i
+              where i.checker_person_id = p_person and i.retracted_at is null and i.flagged_on <= p_today
+              order by coalesce(i.attached_to, i.id), (i.attached_to is not null), i.flagged_at, i.id) k) s
   join school_year y on y.id = s.school_year_id
 $$;
 
@@ -285,9 +308,11 @@ declare
   v_today date := school_today();
   v_year uuid;
   v_id uuid;
-  v_current uuid;          -- the counted strike behind the checker's current suspension, if any
-  v_current_at timestamptz;
+  v_incident uuid;         -- the incident this flag belongs to, if the check predates a counted strike
 begin
+  if current_setting('transaction_isolation') <> 'read committed' then
+    raise exception 'flag_peer_check_abuse must run at read committed isolation';
+  end if;
   if not peer_check_judge_ok() or p_check is null then
     raise exception 'peer check flag refused';
   end if;
@@ -309,25 +334,26 @@ begin
   end if;
   -- Serialize flags on one checker so two at once can't both count.
   perform pg_advisory_xact_lock(hashtext('peer_check_strike:' || m.checked_by::text));
-  select t.strike_id, k.flagged_at into v_current, v_current_at
+  -- The most recent counted strike this year that was flagged after the check was made: same incident.
+  select coalesce(k.attached_to, k.id) into v_incident
   from peer_check_strike_terms(m.checked_by, v_today) t join peer_check_strike k on k.id = t.strike_id
-  where t.suspended_through >= v_today
-  order by t.suspended_through desc, k.flagged_at desc limit 1;
+  where k.school_year_id = v_year and k.flagged_at > m.checked_at
+  order by k.flagged_at desc, k.id desc limit 1;
   insert into peer_check_strike (checker_person_id, student_person_id, mastery_check_id, school_year_id,
                                  flagged_on, flagged_by, note, attached_to)
   values (m.checked_by, m.student_person_id, p_check, v_year, v_today, current_person_id(), btrim(p_note),
-          case when v_current is not null and m.checked_at < v_current_at then v_current end)
+          v_incident)
   returning id into v_id;
   update mastery_check set voided_at = now(), voided_by = current_person_id(), void_reason = 'peer_check_abuse'
   where id = p_check;
   return query select t.strike_id, t.strike_number, t.suspended_through
-               from peer_check_strike_terms(m.checked_by, v_today) t
-               where t.strike_id = coalesce((select attached_to from peer_check_strike where id = v_id), v_id);
+               from peer_check_strike_terms(m.checked_by, v_today) t join peer_check_strike k on k.id = t.strike_id
+               where coalesce(k.attached_to, k.id) = coalesce(v_incident, v_id);
 end $$;
 
 -- Retract a strike made in error: the flagging teacher or any teacher of the checker. Returns the
 -- checker's suspension after the change (null: not suspended). The voided check stays voided.
--- Strikes attached to a retracted strike stay attached and keep counting for nothing.
+-- If the strike was the first of an incident, the next unretracted strike attached to it counts instead.
 create function retract_peer_check_strike(p_strike uuid, p_note text) returns date
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare k peer_check_strike;
@@ -353,6 +379,7 @@ end $$;
 -- ======================================================= grants and RLS
 revoke execute on function school_today() from public;
 revoke execute on function peer_check_strike_guard() from public;
+revoke execute on function peer_check_strike_attach_ok() from public;
 revoke execute on function peer_check_strike_no_truncate() from public;
 revoke execute on function peer_check_strike_terms(uuid, date) from public;
 revoke execute on function peer_check_suspended_until(uuid, date) from public;

@@ -43,6 +43,27 @@ and strikes reset each school year.
 - **N2. Flags fail closed.** If the classmate has left the course or the family withdrew mastery consent, the
   teacher can't see the check, and the flag is refused. This is now documented.
 
+## Re-review (privacy CLEAR) and four pre-merge fixes
+
+- **R1. Retracting an incident's first strike erased what was attached to it.** An incident (the first strike
+  and those attached to it) now counts once, as its earliest unretracted strike: the first strike while it
+  stands, otherwise the earliest attached one by flag time. Tests:
+  - flag A, B attaches, retract A: B is strike 1, and Iris is still suspended;
+  - A with B and C attached, A retracted: exactly one strike, B, 7 days from B's flag.
+- **R2. One incident found after its suspension ended still escalated.** A flag attaches to the most recent
+  counted strike that year flagged after the check was made, whether or not that suspension is running.
+  `attached_to` always points at the incident's first strike. Tests:
+  - a check made before strike S, flagged on day 8: it attaches, no strike 2, no new suspension;
+  - a check made after S was flagged: strike 2, 30 days.
+- **R3.** `flag_peer_check_abuse` raises unless `transaction_isolation` is read committed (the advisory lock
+  needs it). Tested at repeatable read. Noted in the README.
+- **R4.** An insert trigger requires `attached_to` to name the first strike of an incident by the same checker
+  in the same school year. Tests: another checker's strike, an attached (non-first) strike, another year;
+  each is refused, even for the owner.
+- I also found and fixed an ordering bug. With two strikes flagged in the same transaction (same timestamp),
+  the counted one was picked by id. Now the incident's first strike always wins ties. The suite ran 4 times in
+  a row, green each time.
+
 ## What migration 0009 does (original design; the review section above overrides where they differ)
 
 - **Flagging is a teacher's judgment.** `flag_peer_check_abuse(check, note)` is security definer, EXECUTE
@@ -102,7 +123,7 @@ PASS tests/calendar.sql               25
 PASS tests/consent_gate.sql           28
 PASS tests/five_levels.sql             4
 PASS tests/peer_checkers.sql          48   (0008, unchanged, still passes)
-PASS tests/peer_suspension.sql        81   (new; 65 before the review fixes)
+PASS tests/peer_suspension.sql        94   (new; 65 at first, 81 after the privacy fixes)
 PASS tests/rls_followups.sql          49   (catalog check: RLS on every table incl. peer_check_strike, owner, no PUBLIC execute)
 PASS tests/rls.sql                   104
 PASS tests/v02_mastery_studentos.sql  22
@@ -159,8 +180,9 @@ insert (statement snapshot). The check is now two statements.
 
 ## Questions for Seno
 
-0. **S3 default.** A flag during a suspension, for a check recorded before that suspension began, attaches to
-   the current strike: no escalation in one sitting. Keep it? The other choice is that each flag counts.
+0. **One incident counts once (S3/R2 default).** A check made before the latest strike that year was flagged
+   attaches to that strike's incident, even after the suspension ended. Keep it? The other choice is that
+   each flag counts. Attaching stays within one school year.
 
 1. **The classmate's view.** When a check is voided, the classmate sees only "peer_check_abuse" on the voided
    row, not the teacher's note. Is that right, or should they get a short note too?
