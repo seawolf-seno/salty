@@ -3,7 +3,7 @@
 -- Ben (…06) is the classmate she checks; Casey (7a…01) teaches every section; Dana (7a…02) is staff
 -- and teaches nobody. Robin (7a…09, made below, fictional) teaches Iris but not Ben.
 -- Durations and the year reset use fixed dates in two fictional school years (2040-41, 2041-42) and
--- the owner-only peer_check_suspended_until(person, date). Today's paths use current_date.
+-- the owner-only peer_check_suspended_until(person, date). Today's paths use school_today() (America/Los_Angeles).
 \set ON_ERROR_STOP on
 begin;
 
@@ -64,6 +64,7 @@ $$;
 \set casey '7a000000-0000-4000-8000-000000000001'
 \set dana  '7a000000-0000-4000-8000-000000000002'
 \set robin '7a000000-0000-4000-8000-000000000009'
+\set avery '7a000000-0000-4000-8000-000000000008'
 
 create function pg_temp.ben_csp01() returns text language sql as $$
   select checked_by_role || ':' || level from current_mastery
@@ -84,8 +85,8 @@ $$;
 -- A school year must contain today for flagging. The fixture year covers 2026-08-19..2027-06-04; add a
 -- one-day year if the suite runs outside it.
 insert into school_year (label, starts_on, ends_on)
-select 'test-today', current_date, current_date
-where not exists (select 1 from school_year where current_date between starts_on and ends_on);
+select 'test-today', school_today(), school_today()
+where not exists (select 1 from school_year where school_today() between starts_on and ends_on);
 -- Robin teaches Iris (Advanced CS, a new section) and not Ben.
 insert into person (id, legal_first_name, last_name, is_sample) values (:'robin', 'Robin', 'Achebe', true);
 insert into role_assignment (person_id, role, starts_on) values (:'robin', 'staff', '2026-08-01');
@@ -94,6 +95,14 @@ insert into section (id, course_id, term_id, teacher_person_id, label) values
   ('2b000000-0000-4000-8000-000000000099', '2a000000-0000-4000-8000-000000000002', '3b000000-0000-4000-8000-000000000001', :'robin', 'Test');
 insert into section_roster (section_id, student_person_id, added_on) values
   ('2b000000-0000-4000-8000-000000000099', :'iris', '2027-01-05');
+-- Avery teaches Ben (Physics, a new section) and not Iris.
+insert into person (id, legal_first_name, last_name, is_sample) values (:'avery', 'Avery', 'Lindqvist', true);
+insert into role_assignment (person_id, role, starts_on) values (:'avery', 'staff', '2026-08-01');
+insert into staff_profile (person_id, title, department, is_faculty) values (:'avery', 'Teacher', 'Science and Technology', true);
+insert into section (id, course_id, term_id, teacher_person_id, label) values
+  ('2b000000-0000-4000-8000-000000000098', '2a000000-0000-4000-8000-000000000004', '3b000000-0000-4000-8000-000000000001', :'avery', 'Test');
+insert into section_roster (section_id, student_person_id, added_on) values
+  ('2b000000-0000-4000-8000-000000000098', :'ben', '2027-01-05');
 insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_at)
 select :'ben', id, 'developing', :'casey', now() - interval '3 days' from objective where code = 'CSP-01';
 
@@ -104,6 +113,11 @@ select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', pg_temp.rpc
 select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', format('select coalesce(peer_check_suspended_until(%L)::text, ''none'')', :'iris')) = 'none',
   'Iris is not suspended');
 select pg_temp.last_check() as chk1 \gset
+-- A second check of Ben by Iris, recorded an hour earlier (owner backdates it; the rule still holds).
+select pg_temp.as_text('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01'));
+select (select id from mastery_check where checked_by = :'iris' and checked_by_role = 'peer' and id <> :'chk1') as chka \gset
+update mastery_check set checked_at = now() - interval '1 hour' where id = :'chka';
+select pg_temp.check(pg_temp.last_check() = :'chk1', 'fixture: chk1 is the newer of two peer checks of Ben');
 
 -- ---------------------------------------------------------------- who may flag
 select pg_temp.check(not has_function_privilege('salty_agent', 'flag_peer_check_abuse(uuid, text)', 'execute')
@@ -144,39 +158,56 @@ select pg_temp.check(true, 'a login that is also salty_agent cannot flag, even w
 
 -- ---------------------------------------------------------------- the flag: void + strike 1
 select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', pg_temp.flag_sql(:'chk1', 'Signed off without watching Ben explain it.'))
-                     = '1|' || (current_date + 6)::text,
+                     = '1|' || (school_today() + 6)::text,
   'Casey flags: strike 1, suspended through today + 6 (7 days with the flag day)');
 select pg_temp.check((select voided_at is not null and voided_by = :'casey' and void_reason = 'peer_check_abuse'
                       from mastery_check where id = :'chk1'),
   'the peer check is voided (who, when, fixed reason), not deleted');
-select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben', 'select pg_temp.ben_csp01()') = 'teacher:developing'
-                     and pg_temp.as_text('salty_tools_teacher', :'casey', 'select pg_temp.ben_csp01()') = 'teacher:developing',
-  'the voided check no longer counts: Ben falls back to Developing');
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', format(
+  'select count(*)::text from current_mastery c join mastery_check m on m.student_person_id = c.student_person_id and m.objective_id = c.objective_id and m.checked_at = c.checked_at where m.id = %L', :'chk1')) = '0',
+  'the voided check no longer counts in current_mastery (Ben''s other, unflagged peer check still does)');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben', 'select count(*)::text from mastery_check where voided_at is not null') = '0'
+                     and pg_temp.as_text('salty_tools_student', :'ben', format('select count(*)::text from mastery_check where id = %L', :'chk1')) = '0'
+                     and pg_temp.as_text('salty_tools_student', :'ben', 'select count(*)::text from mastery_check') <> '0',
+  'B1: the classmate reads none of the voided rows (they would reveal the strike), still reads his other checks');
+savepoint ai_on;
+insert into consent_grant (subject_person_id, grantor_person_id, scope, status, granted_at)
+values (:'ben', '9a000000-0000-4000-8000-000000000006', 'ai_processing', 'granted', now());
+select pg_temp.check(pg_temp.as_text('salty_agent', :'casey', format('select count(*)::text from mastery_check where student_person_id = %L', :'ben')) <> '0'
+                     and pg_temp.as_text('salty_agent', :'casey', 'select count(*)::text from mastery_check where voided_at is not null') = '0',
+  'B2: with the classmate allowing ai_processing, an agent reads his checks but no voided row');
+rollback to savepoint ai_on;
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', format('select count(*)::text from mastery_check where id = %L and voided_at is not null', :'chk1')) = '1',
+  'the classmate''s teacher still sees the void');
 select pg_temp.check((select count(*) from peer_check_strike where checker_person_id = :'iris' and student_person_id = :'ben'
-                        and mastery_check_id = :'chk1' and flagged_by = :'casey' and flagged_on = current_date) = 1,
+                        and mastery_check_id = :'chk1' and flagged_by = :'casey' and flagged_on = school_today()) = 1,
   'one strike recorded against Iris');
 select pg_temp.refuses_with('salty_tools_teacher', :'casey', pg_temp.flag_sql(:'chk1', 'again'),
   'this peer check is already voided', 'a check is flagged once');
 select pg_temp.owner_refused(format('update mastery_check set voided_at = null, voided_by = null, void_reason = null where id = %L', :'chk1'),
   'a voided check stays voided', 'a void cannot be undone, even by the owner');
+select pg_temp.owner_refused(format($$update mastery_check set voided_at = now(), voided_by = %L, void_reason = 'peer_check_abuse' where id = %L$$, :'casey', :'chka'),
+  'a check is voided only with a strike%', 'S4: no void without a strike, even by the owner');
+select pg_temp.owner_refused(format($$update mastery_check set voided_at = now(), voided_by = %L, void_reason = 'peer_check_abuse' where id = %L$$, :'ben', :'chka'),
+  'a check is voided only by staff', 'S4: a void names a staff member');
 
 -- ---------------------------------------------------------------- refused while suspended
 select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', format('select peer_check_suspended_until(%L)::text', :'iris'))
-                     = (current_date + 6)::text,
+                     = (school_today() + 6)::text,
   'Iris sees her own suspension date');
 create temp table n0 as select count(*) as n from peer_check_attempt where checker_person_id = :'iris';
 select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01')) is null,
   'while suspended, record_peer_check returns null (no error, so the log row survives)');
 select pg_temp.check((select count(*) from peer_check_attempt where checker_person_id = :'iris') = (select n + 1 from n0),
   'and the attempt is logged in peer_check_attempt');
-select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben', 'select pg_temp.ben_csp01()') = 'teacher:developing',
-  'and Ben''s level does not change');
+select pg_temp.check((select count(*) from mastery_check where checked_by = :'iris' and checked_by_role = 'peer') = 2,
+  'and no check is stored');
 select pg_temp.owner_refused(
   format($$insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_by_role)
            values (%L, %L, 'proficient', %L, 'peer')$$, :'ben', (select id from objective where code = 'CSP-01'), :'iris'),
   '%privilege is suspended through%', 'the trigger refuses a suspended checker for every writer (owner sees the reason)');
 select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', format('select peer_check_suspended_until(%L)::text', :'iris'))
-                     = (current_date + 6)::text,
+                     = (school_today() + 6)::text,
   'a teacher of the checker sees the suspension date');
 select pg_temp.refuses_with('salty_tools_student', :'ben', format('select peer_check_suspended_until(%L)', :'iris'),
   'not allowed', 'a classmate cannot ask about another student''s suspension');
@@ -192,7 +223,7 @@ select pg_temp.check(not has_function_privilege('salty_tools_student', 'peer_che
 -- ---------------------------------------------------------------- reads (RLS)
 select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris',
   'select strike_number || ''|'' || note || ''|'' || flagged_by || ''|'' || flagged_by_name || ''|'' || suspended_through from my_peer_check_strikes()')
-  = '1|Signed off without watching Ben explain it.|' || :'casey' || '|Casey Morgan|' || (current_date + 6)::text,
+  = '1|Signed off without watching Ben explain it.|' || :'casey' || '|Casey Morgan|' || (school_today() + 6)::text,
   'the checker sees strike number, note, flagging teacher (id and name) and the date');
 select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', 'select count(*)::text from peer_check_strike where flagged_by is not null and note <> ''''') = '1',
   'the checker reads her strike row directly, note and flagging teacher included');
@@ -202,7 +233,54 @@ select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben', 'select coun
 select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', 'select count(*)::text from peer_check_strike') = '1'
                      and pg_temp.as_text('salty_tools_teacher', :'robin', 'select count(*)::text from peer_check_strike') = '1'
                      and pg_temp.as_text('salty_tools_teacher', :'dana', 'select count(*)::text from peer_check_strike') = '0',
-  'teachers of the checker or of the classmate read the strike; other staff read nothing');
+  'teachers of the checker read the strike; other staff read nothing');
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'avery', 'select count(*)::text from peer_check_strike') = '0',
+  'B3: a teacher of only the classmate reads no strike');
+savepoint iris_no_mastery;
+insert into consent_grant (subject_person_id, grantor_person_id, scope, status, granted_at)
+values (:'iris', '9a000000-0000-4000-8000-000000000005', 'mastery', 'denied', now());
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', 'select count(*)::text from peer_check_strike') = '0'
+                     and pg_temp.as_text('salty_tools_teacher', :'robin', 'select count(*)::text from peer_check_strike') = '0',
+  'B3: when the checker''s family denies mastery, her teachers read no strikes');
+select pg_temp.refuses_with('salty_tools_teacher', :'casey', format('select peer_check_suspended_until(%L)', :'iris'),
+  'not allowed', 'B3: and cannot ask her suspension date');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', 'select count(*)::text from peer_check_strike') = '0'
+                     and pg_temp.as_text('salty_tools_student', :'iris', 'select count(*)::text from my_peer_check_strikes()') = '0',
+  'B3: the checker herself reads no strike rows without mastery consent');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', format('select peer_check_suspended_until(%L)::text', :'iris'))
+                     = (school_today() + 6)::text,
+  'B3: she can still ask her own suspension date');
+rollback to savepoint iris_no_mastery;
+
+-- ---------------------------------------------------------------- S1: the school's date, not the session's
+create function pg_temp.in_zone(z text) returns text language plpgsql as $$
+declare t text;
+begin
+  perform set_config('timezone', z, true);
+  t := school_today()::text || '|' || peer_check_suspended_until('5a000000-0000-4000-8000-000000000005', school_today())::text;
+  perform set_config('timezone', 'America/Los_Angeles', true);
+  return t;
+end $$;
+select pg_temp.check(pg_temp.in_zone('Pacific/Kiritimati') = pg_temp.in_zone('Etc/GMT+12')
+                     and pg_temp.in_zone('UTC') = pg_temp.in_zone('America/Los_Angeles')
+                     and split_part(pg_temp.in_zone('UTC'), '|', 1) = (now() at time zone 'America/Los_Angeles')::date::text,
+  'S1: school_today() and the suspension answer do not move with the session TimeZone (UTC+14 vs UTC-12)');
+
+-- ---------------------------------------------------------------- S3: one incident does not escalate in one sitting
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', pg_temp.flag_sql(:'chka', 'Same afternoon: also signed off Ben earlier.'))
+                     = '1|' || (school_today() + 6)::text,
+  'S3: flagging a check made before the current suspension began attaches to strike 1 (same date)');
+select pg_temp.check((select attached_to = (select id from peer_check_strike where mastery_check_id = :'chk1')
+                      from peer_check_strike where mastery_check_id = :'chka')
+                     and (select voided_at is not null from mastery_check where id = :'chka'),
+  'S3: the attached strike is recorded and linked, and its check is voided');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris',
+                       'select string_agg(coalesce(strike_number::text, ''attached''), '','' order by flagged_on, attached_to nulls first) from my_peer_check_strikes()') = '1,attached'
+                     and pg_temp.as_text('salty_tools_student', :'iris', format('select peer_check_suspended_until(%L)::text', :'iris')) = (school_today() + 6)::text,
+  'S3: still strike 1 and 7 days; the checker sees the second flag as attached');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben', 'select pg_temp.ben_csp01()') = 'teacher:developing'
+                     and pg_temp.as_text('salty_tools_teacher', :'casey', 'select pg_temp.ben_csp01()') = 'teacher:developing',
+  'both peer checks voided: Ben falls back to the teacher''s Developing (as Ben and as his teacher)');
 select pg_temp.refuses_with('salty_agent', :'casey', 'select count(*) from peer_check_strike',
   'permission denied%', 'agents read no strikes');
 select pg_temp.refuses_with('salty_agent', :'casey', 'select count(*) from my_peer_check_strikes()',
@@ -216,7 +294,7 @@ select pg_temp.refuses_with('salty_tools_student', :'iris', 'delete from peer_ch
   'permission denied%', 'the checker cannot delete her strike');
 select pg_temp.refuses_with('salty_tools_teacher', :'casey',
   format($$insert into peer_check_strike (checker_person_id, student_person_id, mastery_check_id, school_year_id, flagged_on, flagged_by, note)
-           values (%L, %L, %L, (select id from school_year limit 1), current_date, %L, 'x')$$, :'iris', :'ben', :'chk1', :'casey'),
+           values (%L, %L, %L, (select id from school_year limit 1), school_today(), %L, 'x')$$, :'iris', :'ben', :'chk1', :'casey'),
   'permission denied%', 'teachers cannot insert strikes (only through the function)');
 select pg_temp.owner_refused('delete from peer_check_strike', 'peer check strikes are never deleted%', 'not even the owner deletes a strike');
 select pg_temp.owner_refused('update peer_check_strike set note = ''edited''', 'a peer check strike can only be retracted, once',
@@ -235,8 +313,8 @@ select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'robin',
                        format('select coalesce(retract_peer_check_strike(%L, ''Iris was checking a different objective; my mistake.'')::text, ''none'')', :'s1')) = 'none',
   'a teacher of the checker (not the flagger) retracts; the suspension recomputes to none');
 select pg_temp.check((select retracted_at is not null and retracted_by = :'robin' from peer_check_strike where id = :'s1')
-                     and (select count(*) from peer_check_strike) = 1,
-  'the retraction is recorded; the strike is kept');
+                     and (select count(*) from peer_check_strike) = 2,
+  'the retraction is recorded; the strikes are kept');
 select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', format('select coalesce(peer_check_suspended_until(%L)::text, ''none'')', :'iris')) = 'none',
   'Iris is no longer suspended');
 select pg_temp.check((select voided_at is not null from mastery_check where id = :'chk1')
@@ -247,14 +325,14 @@ select pg_temp.refuses_with('salty_tools_teacher', :'casey', format('select retr
 select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01')) is not null
                      and pg_temp.as_text('salty_tools_student', :'ben', 'select pg_temp.ben_csp01()') = 'peer:proficient',
   'after the retraction Iris can certify again');
-select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', 'select retract_note from my_peer_check_strikes()')
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', format('select retract_note from my_peer_check_strikes() where strike_id = %L', :'s1'))
                        = 'Iris was checking a different objective; my mistake.'
-                     and pg_temp.as_text('salty_tools_student', :'iris', 'select coalesce(strike_number::text, ''none'') from my_peer_check_strikes()') = 'none',
+                     and pg_temp.as_text('salty_tools_student', :'iris', format('select coalesce(strike_number::text, ''none'') from my_peer_check_strikes() where strike_id = %L', :'s1')) = 'none',
   'the checker sees the retraction and the strike no longer has a number');
 -- The flagging teacher can retract too (a second flag, retracted by Casey).
 select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', pg_temp.flag_sql(pg_temp.last_check(), 'Second look.')) like '1|%',
   'a new flag after a retraction is strike 1 again');
-select (select id from peer_check_strike where retracted_at is null) as s2 \gset
+select (select id from peer_check_strike where retracted_at is null and attached_to is null) as s2 \gset
 select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey', format('select coalesce(retract_peer_check_strike(%L, ''Wrong student.'')::text, ''none'')', :'s2')) = 'none',
   'the flagging teacher retracts their own strike');
 
