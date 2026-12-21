@@ -1,0 +1,319 @@
+-- Salty 0009: a student who abuses peer checks loses the privilege (Seno, 2026-12-21).
+--
+-- 0008 stays as it is: a student holding Extending may certify a classmate at Proficient. This
+-- migration adds the consequence for abusing it.
+--
+-- 1. Only a teacher decides what counts as abuse. It is a human judgment: no agent or model may
+--    flag (agents have no EXECUTE, and a login that is also an agent is refused). The teacher must
+--    teach the checked student in the objective's course and be able to see the check (the same
+--    test as mastery_teacher_read). flag_peer_check_abuse(check, note):
+--      a. voids the peer check (voided_at, voided_by, void_reason). current_mastery ignores voided
+--         checks, so the classmate's level falls back to what it was without it;
+--      b. records a strike against the checker, with the teacher's note.
+-- 2. Strikes count per school year: the school_year that contains the flag date. They reset each
+--    year (Seno confirmed 2026-12-21). Strike 1: suspended 7 days, the flag day included (flagged
+--    Monday, back the next Monday). Strike 2: 30 days. Strike 3 or more: through the school year's
+--    last day. A strike's number is its place among the checker's unretracted strikes that year,
+--    so it is computed, not stored; retracting one renumbers the rest.
+--    peer_check_suspended_until(person) is the last day of the suspension (inclusive), or null when
+--    the person is not suspended. The privilege returns the day after.
+-- 3. A suspended checker is refused like any other refusal in 0008: record_peer_check returns null
+--    and the attempt is logged in peer_check_attempt (raising would roll the log row back). The
+--    refusal is about the student themselves, so pacifica-tools may tell them plainly: on null it
+--    calls peer_check_suspended_until(self) and, when that is not null, says "You can record peer
+--    checks again on <date + 1>" (or "next school year" after a third strike), and can show the
+--    strikes from my_peer_check_strikes(). The trigger enforces the suspension for every writer.
+-- 4. A teacher can retract a strike made in error (the flagging teacher or any teacher of the
+--    checker). Retraction is recorded (who, when, why); strikes are never deleted. Retracting does
+--    NOT restore the voided check: the teacher can check the classmate directly, in person.
+-- 5. Reads. The checker reads their own strikes, the teacher's note and the flagging teacher's id
+--    and name (Seno, 2026-12-21: a student should know why and who). Teachers of the checker or of
+--    the checked student read strikes. Agents read nothing here. Nobody writes except through the
+--    functions; salty_owner has everything.
+--
+-- The voided check row gets a fixed reason ('peer_check_abuse'), not the teacher's note: the checked
+-- classmate reads their own checks, and the note is about the checker's conduct. The note lives on
+-- the strike, which the classmate cannot read.
+
+set local role salty_owner;
+
+-- ======================================================= voiding a peer check
+alter table mastery_check
+  add column voided_at timestamptz,
+  add column voided_by uuid references person(id),
+  add column void_reason text check (void_reason in ('peer_check_abuse'));
+alter table mastery_check add constraint mastery_check_void_shape
+  check ((voided_at is null and voided_by is null and void_reason is null)
+      or (voided_at is not null and voided_by is not null and void_reason is not null
+          and checked_by_role = 'peer'));
+comment on column mastery_check.voided_at is
+  'Set when a teacher voids a peer check for abuse (0009). A voided check does not count in current_mastery.';
+
+-- Same columns as 0008; voided checks no longer count.
+create or replace view current_mastery with (security_invoker = true) as
+select distinct on (m.student_person_id, m.objective_id)
+       m.student_person_id, m.objective_id, m.level, m.checked_by, m.checked_at, m.checked_by_role
+from mastery_check m
+where m.voided_at is null
+  and (m.checked_by_role = 'teacher'
+   or coalesce((select t.level from mastery_check t
+                where t.student_person_id = m.student_person_id and t.objective_id = m.objective_id
+                  and t.checked_by_role = 'teacher' and t.voided_at is null and t.checked_at <= m.checked_at
+                order by t.checked_at desc, t.id desc limit 1), 'not_yet') < m.level)
+order by m.student_person_id, m.objective_id, m.checked_at desc, (m.checked_by_role = 'teacher') desc, m.id;
+
+-- ======================================================= strikes
+create table peer_check_strike (
+  id uuid primary key default gen_random_uuid(),
+  checker_person_id uuid not null references person(id),
+  student_person_id uuid not null references person(id),      -- the classmate the check was about
+  mastery_check_id uuid not null unique references mastery_check(id),
+  school_year_id uuid not null references school_year(id),
+  flagged_on date not null,
+  flagged_at timestamptz not null default now(),
+  flagged_by uuid not null references person(id),
+  note text not null check (btrim(note) <> '' and length(note) <= 2000),
+  retracted_at timestamptz,
+  retracted_by uuid references person(id),
+  retract_note text check (retract_note is null or (btrim(retract_note) <> '' and length(retract_note) <= 2000)),
+  check ((retracted_at is null and retracted_by is null and retract_note is null)
+      or (retracted_at is not null and retracted_by is not null and retract_note is not null))
+);
+create index on peer_check_strike (checker_person_id, school_year_id, flagged_at);
+alter table peer_check_strike enable row level security;
+comment on table peer_check_strike is
+  'A teacher''s finding that a student abused peer checks (0009). Never deleted; retraction is recorded. '
+  'Strike numbers and suspensions are computed per school year by peer_check_suspended_until().';
+
+-- Strikes are audited: no delete, and the only change is a one-time retraction. Applies to the owner too.
+create function peer_check_strike_guard() returns trigger
+language plpgsql set search_path = public, pg_temp as $$
+begin
+  if tg_op = 'DELETE' then
+    raise exception 'peer check strikes are never deleted (retract instead)';
+  end if;
+  if old.retracted_at is not null
+     or (to_jsonb(new) - 'retracted_at' - 'retracted_by' - 'retract_note')
+        is distinct from (to_jsonb(old) - 'retracted_at' - 'retracted_by' - 'retract_note') then
+    raise exception 'a peer check strike can only be retracted, once';
+  end if;
+  return new;
+end $$;
+create trigger peer_check_strike_guard before update or delete on peer_check_strike
+  for each row execute function peer_check_strike_guard();
+create function peer_check_strike_no_truncate() returns trigger
+language plpgsql set search_path = public, pg_temp as $$
+begin raise exception 'peer check strikes are never deleted'; end $$;
+create trigger peer_check_strike_no_truncate before truncate on peer_check_strike
+  for each statement execute function peer_check_strike_no_truncate();
+
+-- ======================================================= suspension (computed)
+-- Each unretracted strike flagged on or before p_today, numbered within its school year, and the last
+-- day it keeps the checker suspended. Owner-only (takes any person and any date).
+create function peer_check_strike_terms(p_person uuid, p_today date)
+returns table (strike_id uuid, strike_number int, suspended_through date)
+language sql stable security definer set search_path = public, pg_temp as $$
+  select s.id, s.n::int,
+         case when s.n = 1 then s.flagged_on + 6
+              when s.n = 2 then s.flagged_on + 29
+              else y.ends_on end
+  from (select k.*, row_number() over (partition by k.school_year_id order by k.flagged_at, k.id) as n
+        from peer_check_strike k
+        where k.checker_person_id = p_person and k.retracted_at is null and k.flagged_on <= p_today) s
+  join school_year y on y.id = s.school_year_id
+$$;
+
+-- Last day of the suspension on p_today (inclusive), or null. Owner-only: tests pass fixed dates.
+create function peer_check_suspended_until(p_person uuid, p_today date) returns date
+language sql stable security definer set search_path = public, pg_temp as $$
+  select max(suspended_through) from peer_check_strike_terms(p_person, p_today)
+  where suspended_through >= p_today
+$$;
+
+-- The callable form: today, about yourself or a student you teach. Anyone else is an error, not a
+-- null (null means "not suspended").
+create function peer_check_suspended_until(p_person uuid) returns date
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+begin
+  if current_person_id() is null or p_person is null
+     or not (p_person = current_person_id() and in_record(p_person) or teaches_student(p_person)) then
+    raise exception 'not allowed';
+  end if;
+  return peer_check_suspended_until(p_person, current_date);
+end $$;
+
+-- A student's own strikes, with number, suspension, the teacher's note and who flagged them.
+create function my_peer_check_strikes()
+returns table (strike_id uuid, school_year text, flagged_on date, strike_number int, suspended_through date,
+               note text, flagged_by uuid, flagged_by_name text, retracted_at timestamptz, retract_note text)
+language sql stable security definer set search_path = public, pg_temp as $$
+  select k.id, y.label, k.flagged_on, t.strike_number, t.suspended_through, k.note, k.flagged_by,
+         concat_ws(' ', coalesce(p.preferred_name, p.legal_first_name), p.last_name),
+         k.retracted_at, k.retract_note
+  from peer_check_strike k
+  join school_year y on y.id = k.school_year_id
+  join person p on p.id = k.flagged_by
+  left join peer_check_strike_terms(k.checker_person_id, current_date) t on t.strike_id = k.id
+  where k.checker_person_id = current_person_id() and in_record(current_person_id())
+  order by k.flagged_at
+$$;
+
+-- ======================================================= the rule (0008) + suspension, and the trigger
+-- Suspension is checked first: it is about the checker alone, so it reveals nothing about the classmate.
+create or replace function peer_check_refusal(p_checker uuid, p_student uuid, p_objective uuid, p_level mastery_level)
+returns text language sql stable security definer set search_path = public, pg_temp as $$
+  select case
+    when p_checker is null or p_student is null or p_objective is null or p_level is null
+      then 'peer check refused: checker, student, objective and level are required'
+    when peer_check_suspended_until(p_checker, current_date) is not null
+      then 'peer check refused: the checker''s peer-check privilege is suspended through '
+           || peer_check_suspended_until(p_checker, current_date)
+    when p_checker = p_student
+      then 'peer check refused: a student cannot check themselves'
+    when p_level <> 'proficient'
+      then 'peer check refused: a peer certifies proficient only (a teacher confirms extending)'
+    when not on_course_roster(p_checker, objective_course(p_objective))
+      or not on_course_roster(p_student, objective_course(p_objective))
+      then 'peer check refused: checker and student must both be in the objective''s course'
+    when coalesce((select level from current_mastery
+                   where student_person_id = p_checker and objective_id = p_objective), 'not_yet') <> 'extending'
+      then 'peer check refused: the checker must hold extending on this objective'
+    when not consent_allows(p_checker, 'mastery') or not consent_allows(p_student, 'mastery')
+      then 'peer check refused: mastery consent is missing'
+  end
+$$;
+
+-- As 0008, plus: an update that only voids a check skips the rule (the checker may since have been
+-- suspended or left the course), and a void is permanent.
+create or replace function require_valid_checker() returns trigger
+language plpgsql set search_path = public, pg_temp as $$
+declare
+  why text;
+  is_owner boolean := pg_has_role(current_user, 'salty_owner', 'member');
+begin
+  if tg_op = 'UPDATE' then
+    if old.voided_at is not null and (new.voided_at, new.voided_by, new.void_reason)
+                                       is distinct from (old.voided_at, old.voided_by, old.void_reason) then
+      raise exception 'a voided check stays voided';
+    end if;
+    if (to_jsonb(new) - 'voided_at' - 'voided_by' - 'void_reason')
+       = (to_jsonb(old) - 'voided_at' - 'voided_by' - 'void_reason') then
+      return new;
+    end if;
+  end if;
+  if new.checked_by_role = 'peer' then
+    if not is_owner then
+      raise exception 'peer check refused';
+    end if;
+    why := peer_check_refusal(new.checked_by, new.student_person_id, new.objective_id, new.level);
+    if why is not null then
+      raise exception '%', why;
+    end if;
+  else
+    if not is_owner and new.checked_by is distinct from current_person_id() then
+      raise exception 'mastery check refused';
+    end if;
+    if not is_staff(new.checked_by) then
+      raise exception 'mastery checks are issued in person by staff (checked_by must be staff)';
+    end if;
+  end if;
+  return new;
+end $$;
+
+-- ======================================================= who may flag or retract
+-- A staff caller, and not an agent. EXECUTE is granted to salty_tools_teacher only; this also refuses
+-- a login that is a member of salty_agent (superusers are members of everything, so they are skipped:
+-- they bypass the grants anyway).
+create function peer_check_judge_ok() returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select current_person_id() is not null and is_staff(current_person_id())
+     and ((select rolsuper from pg_roles where rolname = session_user)
+          or not pg_has_role(session_user, 'salty_agent', 'member'))
+$$;
+
+-- Void a peer check for abuse and strike the checker. The teacher must teach the checked student in
+-- the objective's course with mastery consent (the test mastery_teacher_read uses), so a teacher can
+-- flag only a check they can see. Any other check id gets the same 'peer check flag refused'.
+create function flag_peer_check_abuse(p_check uuid, p_note text)
+returns table (strike_id uuid, strike_number int, suspended_through date)
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  m mastery_check;
+  v_year uuid;
+  v_id uuid;
+begin
+  if not peer_check_judge_ok() or p_check is null then
+    raise exception 'peer check flag refused';
+  end if;
+  if p_note is null or btrim(p_note) = '' or length(p_note) > 2000 then
+    raise exception 'a note (1 to 2000 characters) saying what happened is required';
+  end if;
+  select * into m from mastery_check where id = p_check for update;
+  if not found or m.checked_by_role <> 'peer'
+     or not teaches_student_in_course(m.student_person_id, objective_course(m.objective_id))
+     or not consent_ok(m.student_person_id, 'mastery') then
+    raise exception 'peer check flag refused';
+  end if;
+  if m.voided_at is not null then
+    raise exception 'this peer check is already voided';
+  end if;
+  select id into v_year from school_year where current_date between starts_on and ends_on;
+  if v_year is null then
+    raise exception 'no school year contains %: load the school calendar before flagging', current_date;
+  end if;
+  update mastery_check set voided_at = now(), voided_by = current_person_id(), void_reason = 'peer_check_abuse'
+  where id = p_check;
+  insert into peer_check_strike (checker_person_id, student_person_id, mastery_check_id, school_year_id,
+                                 flagged_on, flagged_by, note)
+  values (m.checked_by, m.student_person_id, p_check, v_year, current_date, current_person_id(), btrim(p_note))
+  returning id into v_id;
+  return query select t.strike_id, t.strike_number, t.suspended_through
+               from peer_check_strike_terms(m.checked_by, current_date) t where t.strike_id = v_id;
+end $$;
+
+-- Retract a strike made in error: the flagging teacher or any teacher of the checker. Returns the
+-- checker's suspension after the change (null: not suspended). The voided check stays voided.
+create function retract_peer_check_strike(p_strike uuid, p_note text) returns date
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare k peer_check_strike;
+begin
+  if not peer_check_judge_ok() or p_strike is null then
+    raise exception 'strike retraction refused';
+  end if;
+  if p_note is null or btrim(p_note) = '' or length(p_note) > 2000 then
+    raise exception 'a note (1 to 2000 characters) saying why is required';
+  end if;
+  select * into k from peer_check_strike where id = p_strike for update;
+  if not found or not (k.flagged_by = current_person_id() or teaches_student(k.checker_person_id)) then
+    raise exception 'strike retraction refused';
+  end if;
+  if k.retracted_at is not null then
+    raise exception 'this strike is already retracted';
+  end if;
+  update peer_check_strike set retracted_at = now(), retracted_by = current_person_id(), retract_note = btrim(p_note)
+  where id = p_strike;
+  return peer_check_suspended_until(k.checker_person_id, current_date);
+end $$;
+
+-- ======================================================= grants and RLS
+revoke execute on function peer_check_strike_guard() from public;
+revoke execute on function peer_check_strike_no_truncate() from public;
+revoke execute on function peer_check_strike_terms(uuid, date) from public;
+revoke execute on function peer_check_suspended_until(uuid, date) from public;
+revoke execute on function peer_check_suspended_until(uuid) from public;
+revoke execute on function my_peer_check_strikes() from public;
+revoke execute on function peer_check_judge_ok() from public;
+revoke execute on function flag_peer_check_abuse(uuid, text) from public;
+revoke execute on function retract_peer_check_strike(uuid, text) from public;
+
+grant execute on function flag_peer_check_abuse(uuid, text), retract_peer_check_strike(uuid, text)
+  to salty_tools_teacher;
+grant execute on function peer_check_suspended_until(uuid) to salty_tools_teacher, salty_tools_student;
+grant execute on function my_peer_check_strikes() to salty_tools_student;
+
+-- Reads only; writes go through the functions (no INSERT/UPDATE/DELETE grant). Agents: nothing.
+grant select on peer_check_strike to salty_tools_teacher, salty_tools_student;
+create policy strike_teacher on peer_check_strike for select to salty_tools_teacher
+  using (teaches_student(checker_person_id) or teaches_student(student_person_id));
+create policy strike_student on peer_check_strike for select to salty_tools_student
+  using (checker_person_id = current_person_id() and in_record(current_person_id()));
