@@ -22,6 +22,7 @@ invented (`is_sample = true`). Real records never go in git.
 | `migrations/0006_rls_followups.sql` | Privacy-review follow-ups: decided approvals frozen, run log written only through its functions, students edit four project columns, gift affirmation all-or-nothing, school-wide measures only from the owner or an evidence run, no function executable by PUBLIC |
 | `migrations/0007_school_calendar.sql` | One school calendar: A/B weekdays on `school_year`, bells (`school_block`), days off, Friday letters, `school_day(d)`, `teaching_week` |
 | `migrations/0008_peer_checkers.sql` | Peer checks: a student holding Extending may certify a classmate in the course at Proficient, through `record_peer_check()` |
+| `migrations/0009_peer_check_suspension.sql` | Abuse of peer checks: a teacher voids the check and strikes the checker; suspended 7 days, 30 days, then the rest of the school year (strikes reset each year) |
 | `fixtures/01_people_classes.sql` | Six fictional students, their families, two staff, five spring 2027 courses, mixed consent |
 | `fixtures/02_mastery_body.sql` | 30 placeholder objectives, mastery checks, practice, 10 moments, service, modes, AI level 0 for everyone |
 | `tests/consent_gate.sql` | Consent gate and guard tests (28 checks) |
@@ -29,6 +30,7 @@ invented (`is_sample = true`). Real records never go in git.
 | `tests/approval_owner.sql` | Approval items need an owner; only the owner decides (3 checks) |
 | `tests/rls.sql` | Roles and row-level security, run as each role with a person id |
 | `tests/peer_checkers.sql` | Peer checks: the allowed case and each refusal, as each role (48 checks) |
+| `tests/peer_suspension.sql` | Peer-check strikes: durations, year reset, voiding, who may flag and retract, reads, review fixes (94 checks) |
 | `tests/rls_followups.sql` | The eight 0006 follow-ups, one section each, plus a catalog check that every table has RLS and no function is executable by PUBLIC (49 checks) |
 | `tests/calendar.sql`, `tests/import_calendar.sh` | School calendar and its importer, against the fictional `tests/data/schedule.toml` |
 | `scripts/import_calendar.py` | Loads OmaMastery's `schedule.toml` (first/last day, A/B days, bells, Friday letters, days off); `make import-calendar` |
@@ -55,7 +57,10 @@ v0.2 guards: only staff issue mastery levels (five: not yet, beginning, developi
 except a peer check (0008): a student who currently holds Extending on an objective may certify a
 classmate in the same course at Proficient (AI off), never themselves, with mastery consent on both sides.
 A peer check never lowers a level: `current_mastery` ignores it unless it is above the student's
-latest teacher level; `ai_level` stays 0 while `student_ai_enabled` is off
+latest teacher level. A teacher who finds a peer check abused voids it and strikes the checker (0009);
+a voided check does not count, and the checker is suspended from peer checks for 7 days, then 30
+days, then the rest of the school year (strikes count per school year and can be retracted, never
+deleted); `ai_level` stays 0 while `student_ai_enabled` is off
 (flag changes are audited); Locker pointers never carry `private` notes; approved items record who
 approved them; Frontier projects name a beneficiary.
 
@@ -77,6 +82,32 @@ Peer checks (0008): students have no INSERT on `mastery_check`. pacifica-tools m
 `INSERT ... RETURNING`: the checker can't read the row back. A refusal returns null with no reason
 (show the student "not recorded; ask your teacher") and is logged in `peer_check_attempt`, which only
 the student's teachers can read. Evidence is at most 2000 characters.
+
+Peer-check suspension (0009). Only a human teacher flags abuse. The database refuses agent logins
+(`salty_agent`) only; it can't tell a teacher from a model inside a teacher's session. So
+**pacifica-tools must never expose `flag_peer_check_abuse` or `retract_peer_check_strike` as MCP tools a
+model can call**: only a human-only CLI, or an `approval_item` that a human decides.
+- Teacher: `select * from flag_peer_check_abuse(check_id, note)` returns `strike_id, strike_number,
+  suspended_through`. The teacher must teach the checked student in that course. The check is voided,
+  so the classmate's level falls back. `select retract_peer_check_strike(strike_id, note)` (the flagging
+  teacher or any teacher of the checker) returns the checker's new suspension date or null; the voided
+  check stays voided (re-check the classmate in person).
+- Student: when `record_peer_check` returns null, call `select peer_check_suspended_until(<self>)`.
+  If it is not null, tell the student plainly: "You can record peer checks again on <date + 1>" (after
+  a third strike: next school year), and show `select * from my_peer_check_strikes()` (number, date,
+  the teacher's note, the flagging teacher's name). Otherwise show "not recorded; ask your teacher".
+- One incident counts once. A flag on a check recorded before the checker's most recent counted strike
+  that school year was flagged attaches to that strike's incident, even if its suspension is over
+  (recorded, no new number, no extra time). Retracting an incident's first strike hands the count to the
+  next strike attached to it.
+- `flag_peer_check_abuse` refuses to run unless the transaction is READ COMMITTED (the default): its
+  advisory lock on the checker only serializes flags at that level.
+- A flag fails closed when the classmate has left the course or withdrawn mastery consent (the teacher
+  can't see the check either). Dates are the school's (`school_today()`, America/Los_Angeles).
+- `peer_check_suspended_until(person)` is the last day of the suspension (inclusive), for yourself or
+  a student you teach (with mastery consent). Strikes are readable by the checker and the checker's
+  teachers, both only while the checker allows mastery, and the owner. The classmate and agents see no
+  voided rows (a void would reveal the strike); the classmate's teacher sees the void. Agents read nothing.
 
 Per transaction the caller sets who it acts for:
 

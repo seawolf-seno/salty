@@ -63,3 +63,17 @@ pacifica-tools must connect as a tools login role and `set local salty.person_id
   merged in. tests/peer_checkers.sql: 48 checks; all suites pass. Fictional data, throwaway DB only.
 - 2026-12-21: 0004 through 0008 are merged to main, pushed, and applied to `salty_dev` (the real school
   calendar is imported there; it is local only). The branch notes above are from before the merges.
+- 2026-12-21 (night task 19, branch overnight/2026-12-21-19-salty-peer-suspension, not merged): migration 0009
+  peer-check suspension (Seno's decision 2026-12-21). A teacher of the checked student calls
+  `flag_peer_check_abuse(check, note)`: the peer check is voided (current_mastery ignores it) and the checker
+  gets a strike. Strikes count per school year (reset each year): 7 days, 30 days, then through the year's last
+  day. A suspended checker's `record_peer_check` returns null and is logged; `peer_check_suspended_until()` and
+  `my_peer_check_strikes()` let StudentOS say when it returns, why, and which teacher flagged. Retraction is
+  audited, never deleted, and does not restore the check. Agents can't flag or read strikes.
+  tests/peer_suspension.sql: 65 checks; all suites pass. Fictional data, throwaway DB only; salty_dev not touched.
+  Same day, privacy review (blocked) fixed in 0009 itself (never applied): classmate and agents see no voided
+  rows; strike reads need the checker's mastery consent; school_today() (America/Los_Angeles); a flag during a
+  suspension for an earlier check attaches to that strike; a void needs staff + a strike; flag/retract must never
+  be model-callable MCP tools (pacifica-tools). 81 checks; all suites pass. Re-review clear on privacy; four
+  pre-merge fixes (R1-R4: retracting an incident's first strike hands the count on, late-found checks attach
+  even after the suspension, flags only at read committed, attached_to same checker/year). 94 checks.
