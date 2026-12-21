@@ -42,9 +42,22 @@ pacifica-tools must connect as a tools login role and `set local salty.person_id
   callers ask consent only through consent_ok() (self or a taught student), consent_allows() is
   owner-only; practice_answer only for reviewed items in the student's course; is_active_student
   for the student role only. Ten smaller review items are open (docs/decisions.md in the workspace).
+- 2026-12-20 (day queue, branch overnight/2026-12-20-09-salty-rls-followups, not merged): migration
+  0006 closes the eight RLS follow-ups from the privacy review (decided approvals frozen, run log
+  only through its functions, four student-editable project columns, gift affirmation, agent
+  measures insert-only with school-wide ones only from an evidence run, agent approvals about a
+  person need ai_processing, household/person parents match, no PUBLIC-executable function).
+  tests/rls_followups.sql: 49 checks; all suites pass on a fresh throwaway DB; salty_dev not migrated.
+- 2026-12-20 (day task 10, branch overnight/2026-12-20-10-salty-school-calendar, not merged): migration
+  0007 school calendar (A/B weekdays on school_year, school_block, school_day_off, school_friday,
+  school_day(d), teaching_week; read by every tools role, written only by salty_owner) and
+  `scripts/import_calendar.py` + `make import-calendar` for OmaMastery's schedule.toml. Fictional
+  fixture `tests/data/schedule.toml`; tests/calendar.sql + tests/import_calendar.sh pass on a throwaway DB.
+  salty_dev not touched; the real calendar is not imported. Next: pacifica-tools get_class_today / get_my_today.
 - 2026-12-20 (day task 12, branch overnight/2026-12-20-12-salty-peer-checkers, not merged): migration 0008
   peer checkers. `mastery_check.checked_by_role` (teacher | peer). Students record a peer check only through
   `record_peer_check()` (no INSERT): allowed when the checker currently holds Extending on the objective, both
-  are in its course, checker != student, both allow mastery; level fixed at Proficient, AI off; any refusal is
-  one generic error (privacy review fixes B1/B2). A peer check never lowers `current_mastery`.
-  tests/peer_checkers.sql: 39 checks; all earlier tests pass. Fictional data, throwaway DB only.
+  are in its course, checker != student, both allow mastery; level fixed at Proficient, AI off, evidence
+  <= 2000 chars. A refusal returns null with no reason and is logged in `peer_check_attempt` (teachers of the
+  student only). A peer check never lowers `current_mastery`. Two privacy reviews addressed; main (0006, 0007)
+  merged in. tests/peer_checkers.sql: 48 checks; all suites pass. Fictional data, throwaway DB only.

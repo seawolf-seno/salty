@@ -19,6 +19,8 @@ invented (`is_sample = true`). Real records never go in git.
 | `migrations/0003_approval_owner.sql` | Approval items and agent runs record whose they are; only the owner decides |
 | `migrations/0004_roles_rls.sql` | Database roles, `current_person_id()`, row-level security on every table, owner-only guards |
 | `migrations/0005_five_levels_objective_details.sql` | Beginning level; objective title, unit, tags, week, idea, review, level descriptors |
+| `migrations/0006_rls_followups.sql` | Privacy-review follow-ups: decided approvals frozen, run log written only through its functions, students edit four project columns, gift affirmation all-or-nothing, school-wide measures only from the owner or an evidence run, no function executable by PUBLIC |
+| `migrations/0007_school_calendar.sql` | One school calendar: A/B weekdays on `school_year`, bells (`school_block`), days off, Friday letters, `school_day(d)`, `teaching_week` |
 | `migrations/0008_peer_checkers.sql` | Peer checks: a student holding Extending may certify a classmate in the course at Proficient, through `record_peer_check()` |
 | `fixtures/01_people_classes.sql` | Six fictional students, their families, two staff, five spring 2027 courses, mixed consent |
 | `fixtures/02_mastery_body.sql` | 30 placeholder objectives, mastery checks, practice, 10 moments, service, modes, AI level 0 for everyone |
@@ -26,7 +28,10 @@ invented (`is_sample = true`). Real records never go in git.
 | `tests/v02_mastery_studentos.sql` | Mastery, AI ladder, Locker pointer, mode and approval rules (22 checks) |
 | `tests/approval_owner.sql` | Approval items need an owner; only the owner decides (3 checks) |
 | `tests/rls.sql` | Roles and row-level security, run as each role with a person id |
-| `tests/peer_checkers.sql` | Peer checks: the allowed case and each refusal, as each role (39 checks) |
+| `tests/peer_checkers.sql` | Peer checks: the allowed case and each refusal, as each role (48 checks) |
+| `tests/rls_followups.sql` | The eight 0006 follow-ups, one section each, plus a catalog check that every table has RLS and no function is executable by PUBLIC (49 checks) |
+| `tests/calendar.sql`, `tests/import_calendar.sh` | School calendar and its importer, against the fictional `tests/data/schedule.toml` |
+| `scripts/import_calendar.py` | Loads OmaMastery's `schedule.toml` (first/last day, A/B days, bells, Friday letters, days off); `make import-calendar` |
 | `scripts/import_objectives.py` | Loads OmaMastery `plan.toml` course maps into `objective` (upsert by course + code); `make import-drafts` loads the spring 2027 maps |
 | `scripts/migrate.sh` | Applies numbered migrations once each, tracked in `schema_migrations` |
 
@@ -69,8 +74,9 @@ Four NOLOGIN group roles. Each caller connects as its own login role that is a m
 
 Peer checks (0008): students have no INSERT on `mastery_check`. pacifica-tools must call
 `select record_peer_check(student, objective, evidence)`, which returns the new check's id. Don't use
-`INSERT ... RETURNING`: the checker can't read the row back. Every refusal is the same error,
-`peer check refused`, so it says nothing about the classmate.
+`INSERT ... RETURNING`: the checker can't read the row back. A refusal returns null with no reason
+(show the student "not recorded; ask your teacher") and is logged in `peer_check_attempt`, which only
+the student's teachers can read. Evidence is at most 2000 characters.
 
 Per transaction the caller sets who it acts for:
 
@@ -89,6 +95,20 @@ the only way a tools role writes `agent_run`. Only `salty_owner` may change `pil
 `platform_flag` or add sample people (grants plus triggers). Superusers and the table owner bypass
 RLS, so tools must never connect as either. New migrations should run `set local role salty_owner`
 after any statement that needs a superuser, so new objects belong to `salty_owner`.
+
+## The school calendar (0007)
+
+One calendar for every block (decided 2026-12-20). OmaMastery builds `schedule.toml` from Blackbaud,
+Canvas and Google Calendar; `make import-calendar` loads it (default `~/Classes/schedule.toml`,
+override with `CALENDAR=...`). A re-import replaces that year's bells, days off and Friday letters
+in one transaction, so running it twice changes nothing. pacifica-tools and agents read Salty's copy:
+
+```sql
+select * from school_day('2027-01-08');   -- day, school_year_id, meets, letter (A/B), off_label
+select week_of, school_days, monday_meets from teaching_week;   -- Monday-dated weeks with school
+```
+
+Every tools role reads the calendar; only `salty_owner` writes it.
 
 ## Run it locally (Omarchy)
 
