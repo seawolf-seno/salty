@@ -11,7 +11,39 @@ loses it: a week the first time, a month the second time, the rest of the school
 Seno also answered during the run: the student sees the teacher's note **and** which teacher flagged them,
 and strikes reset each school year.
 
-## What migration 0009 does
+## Privacy review (BLOCKED, fixed the same night)
+
+0009 was never applied anywhere, so I edited it in place. Each fix has tests.
+
+- **B1. Voids visible to the classmate.** `mastery_student` now also requires `voided_at is null`, so the
+  classmate can't learn from a void that the checker got a strike. Their level still falls back.
+- **B2. Voids visible to agents.** `mastery_agent_read` now also requires `voided_at is null`. Tested with the
+  classmate allowing ai_processing.
+- **B3. Strike reads skipped consent.**
+  - `strike_teacher` is now `teaches_student(checker) and consent_ok(checker, 'mastery')`. Teachers of only
+    the classmate no longer read strikes; they still see the void through `mastery_teacher_read`.
+  - `strike_student` and `my_peer_check_strikes` also require the checker's own mastery consent.
+  - `peer_check_suspended_until(uuid)` is self, or a teacher of the student with mastery consent.
+  - Without consent the student can still ask her own suspension date (tested).
+- **S1. Today was the session's date.** New `school_today()`, `(now() at time zone 'America/Los_Angeles')::date`,
+  is used for every 0009 date. Tested under UTC+14, UTC-12, UTC and Los Angeles.
+  - 0008's roster checks (`on_course_roster`) still use `current_date`. I didn't change them; that's a small
+    follow-up.
+- **S2. Agent refusal overstated.** The comment and README now say the database refuses only `salty_agent`
+  logins. pacifica-tools must never expose flag or retract as MCP tools a model can call: only a human-only
+  CLI, or an `approval_item` a human decides.
+- **S3. One incident shouldn't escalate in one sitting.** Default (Seno can change it): a flag on a check
+  recorded before the checker's current suspension began attaches to the strike behind that suspension.
+  - It gets a `peer_check_strike` row with `attached_to` set: recorded and linked, no number, no extra time.
+  - Its check is still voided.
+  - Flags on one checker are serialized with an advisory lock, so two at once can't both count.
+- **S4. Who may void.** The trigger now lets a check be voided only by staff, and only when a
+  `peer_check_strike` exists for that check. `flag_peer_check_abuse` inserts the strike first, then the void.
+  The owner can't void without a strike either.
+- **N2. Flags fail closed.** If the classmate has left the course or the family withdrew mastery consent, the
+  teacher can't see the check, and the flag is refused. This is now documented.
+
+## What migration 0009 does (original design; the review section above overrides where they differ)
 
 - **Flagging is a teacher's judgment.** `flag_peer_check_abuse(check, note)` is security definer, EXECUTE
   for `salty_tools_teacher` only.
@@ -70,7 +102,7 @@ PASS tests/calendar.sql               25
 PASS tests/consent_gate.sql           28
 PASS tests/five_levels.sql             4
 PASS tests/peer_checkers.sql          48   (0008, unchanged, still passes)
-PASS tests/peer_suspension.sql        65   (new)
+PASS tests/peer_suspension.sql        81   (new; 65 before the review fixes)
 PASS tests/rls_followups.sql          49   (catalog check: RLS on every table incl. peer_check_strike, owner, no PUBLIC execute)
 PASS tests/rls.sql                   104
 PASS tests/v02_mastery_studentos.sql  22
@@ -127,10 +159,12 @@ insert (statement snapshot). The check is now two statements.
 
 ## Questions for Seno
 
+0. **S3 default.** A flag during a suspension, for a check recorded before that suspension began, attaches to
+   the current strike: no escalation in one sitting. Keep it? The other choice is that each flag counts.
+
 1. **The classmate's view.** When a check is voided, the classmate sees only "peer_check_abuse" on the voided
    row, not the teacher's note. Is that right, or should they get a short note too?
-2. **Teachers who teach only the classmate** can read the checker's strike, including the note. OK, or limit
-   strike reads to teachers of the checker?
+2. ~~Teachers who teach only the classmate read strikes~~: no longer (B3). They see only the void.
 3. **Flagging needs the teacher of the classmate in that course.** A teacher who teaches only the checker
    can't flag (they can't see the check). Is that right?
 4. **Void without a strike?** An honest mistake isn't abuse, but today the only way to void a peer check is

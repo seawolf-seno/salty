@@ -30,7 +30,7 @@ invented (`is_sample = true`). Real records never go in git.
 | `tests/approval_owner.sql` | Approval items need an owner; only the owner decides (3 checks) |
 | `tests/rls.sql` | Roles and row-level security, run as each role with a person id |
 | `tests/peer_checkers.sql` | Peer checks: the allowed case and each refusal, as each role (48 checks) |
-| `tests/peer_suspension.sql` | Peer-check strikes: durations, year reset, voiding, who may flag and retract, reads (65 checks) |
+| `tests/peer_suspension.sql` | Peer-check strikes: durations, year reset, voiding, who may flag and retract, reads, privacy-review fixes (81 checks) |
 | `tests/rls_followups.sql` | The eight 0006 follow-ups, one section each, plus a catalog check that every table has RLS and no function is executable by PUBLIC (49 checks) |
 | `tests/calendar.sql`, `tests/import_calendar.sh` | School calendar and its importer, against the fictional `tests/data/schedule.toml` |
 | `scripts/import_calendar.py` | Loads OmaMastery's `schedule.toml` (first/last day, A/B days, bells, Friday letters, days off); `make import-calendar` |
@@ -83,7 +83,10 @@ Peer checks (0008): students have no INSERT on `mastery_check`. pacifica-tools m
 (show the student "not recorded; ask your teacher") and is logged in `peer_check_attempt`, which only
 the student's teachers can read. Evidence is at most 2000 characters.
 
-Peer-check suspension (0009). Only a teacher flags abuse; agents can't.
+Peer-check suspension (0009). Only a human teacher flags abuse. The database refuses agent logins
+(`salty_agent`) only; it can't tell a teacher from a model inside a teacher's session. So
+**pacifica-tools must never expose `flag_peer_check_abuse` or `retract_peer_check_strike` as MCP tools a
+model can call**: only a human-only CLI, or an `approval_item` that a human decides.
 - Teacher: `select * from flag_peer_check_abuse(check_id, note)` returns `strike_id, strike_number,
   suspended_through`. The teacher must teach the checked student in that course. The check is voided,
   so the classmate's level falls back. `select retract_peer_check_strike(strike_id, note)` (the flagging
@@ -93,9 +96,14 @@ Peer-check suspension (0009). Only a teacher flags abuse; agents can't.
   If it is not null, tell the student plainly: "You can record peer checks again on <date + 1>" (after
   a third strike: next school year), and show `select * from my_peer_check_strikes()` (number, date,
   the teacher's note, the flagging teacher's name). Otherwise show "not recorded; ask your teacher".
+- A flag on a check recorded before the checker's current suspension began attaches to the strike behind
+  it (recorded, no new number, no extra time): one incident doesn't escalate in one sitting.
+- A flag fails closed when the classmate has left the course or withdrawn mastery consent (the teacher
+  can't see the check either). Dates are the school's (`school_today()`, America/Los_Angeles).
 - `peer_check_suspended_until(person)` is the last day of the suspension (inclusive), for yourself or
-  a student you teach. Strikes are readable by the checker, teachers of the checker or of the
-  classmate, and the owner. Agents read nothing.
+  a student you teach (with mastery consent). Strikes are readable by the checker and the checker's
+  teachers, both only while the checker allows mastery, and the owner. The classmate and agents see no
+  voided rows (a void would reveal the strike); the classmate's teacher sees the void. Agents read nothing.
 
 Per transaction the caller sets who it acts for:
 
