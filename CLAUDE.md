@@ -61,3 +61,5 @@ pacifica-tools must connect as a tools login role and `set local salty.person_id
   <= 2000 chars. A refusal returns null with no reason and is logged in `peer_check_attempt` (teachers of the
   student only). A peer check never lowers `current_mastery`. Two privacy reviews addressed; main (0006, 0007)
   merged in. tests/peer_checkers.sql: 48 checks; all suites pass. Fictional data, throwaway DB only.
+- 2026-12-21: 0004 through 0008 are merged to main, pushed, and applied to `salty_dev` (the real school
+  calendar is imported there; it is local only). The branch notes above are from before the merges.
