@@ -179,33 +179,62 @@ select pg_temp.teacher_check(:'ben', 'CSP-01', 'developing', interval '3 days');
 select pg_temp.check(pg_temp.as_text('salty_tools_student', :'ben', 'select pg_temp.ben_csp01()') = 'teacher:developing',
   'a teacher can still lower a level');
 
--- ---------------------------------------------------------------- record_peer_check refusals: one generic error
+-- ---------------------------------------------------------------- record_peer_check refusals: null, logged, no reason
+create function pg_temp.refused_null(pid text, q text, what text) returns void language plpgsql as $$
+declare before bigint := (select count(*) from peer_check_attempt);
+begin
+  if pg_temp.as_text('salty_tools_student', pid, q) is not null then
+    raise exception 'FAILED: % (returned an id)', what;
+  end if;
+  if (select count(*) from peer_check_attempt) <> before + 1 then
+    raise exception 'FAILED: % (no attempt logged)', what;
+  end if;
+  raise notice 'ok: %', what;
+end $$;
 -- Mateo holds Proficient on TF-01 and shares TF with Ben.
-select pg_temp.refuses_with('salty_tools_student', :'mateo', pg_temp.rpc(:'ben', 'TF-01'),
-  'peer check refused', 'generic refusal: the checker holds only proficient');
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.rpc(:'mateo', 'CSP-01'),
-  'peer check refused', 'generic refusal: the student is in another course');
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.rpc(:'iris', 'CSP-01'),
-  'peer check refused', 'generic refusal: checking themselves');
+select pg_temp.refused_null(:'mateo', pg_temp.rpc(:'ben', 'TF-01'), 'refused (null, logged): the checker holds only proficient');
+select pg_temp.refused_null(:'iris', pg_temp.rpc(:'mateo', 'CSP-01'), 'refused (null, logged): the student is in another course');
+select pg_temp.refused_null(:'iris', pg_temp.rpc(:'iris', 'CSP-01'), 'refused (null, logged): checking themselves');
+select pg_temp.check((select count(*) from peer_check_attempt where checker_person_id = :'iris') = 2
+                     and (select count(*) from peer_check_attempt where checker_person_id = :'mateo') = 1,
+  'the log records who tried, and nothing about why (no reason column)');
+select pg_temp.check(not exists (select 1 from information_schema.columns
+                                 where table_name = 'peer_check_attempt' and column_name not in
+                                   ('id', 'checker_person_id', 'student_person_id', 'objective_id', 'attempted_at')),
+  'peer_check_attempt has only checker, student, objective and time');
+select pg_temp.refuses_with('salty_tools_student', :'iris', 'select count(*) from peer_check_attempt',
+  'permission denied%', 'a student cannot read the refusal log');
+select pg_temp.refuses_with('salty_agent', :'casey', 'select count(*) from peer_check_attempt',
+  'permission denied%', 'an agent cannot read the refusal log');
+select pg_temp.refuses_with('salty_tools_teacher', :'casey',
+  format($$insert into peer_check_attempt (checker_person_id, student_person_id, objective_id) values (%L, %L, %L)$$,
+         :'iris', :'ben', (select id from objective where code = 'CSP-01')),
+  'permission denied%', 'a teacher cannot write the refusal log');
+select pg_temp.check(pg_temp.as_num('salty_tools_teacher', :'casey', 'select count(*) from peer_check_attempt') = 3
+                     and pg_temp.as_num('salty_tools_teacher', :'dana', 'select count(*) from peer_check_attempt') = 0,
+  'the teacher of the student reads the refusal log; a teacher who doesn''t teach them reads nothing');
 select pg_temp.refuses_with('salty_tools_student', null, pg_temp.rpc(:'ben', 'CSP-01'),
-  'peer check refused', 'generic refusal: no person id');
+  'peer check refused', 'no person id: an error, nothing logged');
+select pg_temp.refuses_with('salty_tools_student', :'iris',
+  format('select record_peer_check(%L, %L, %L)', :'ben', (select id from objective where code = 'CSP-01'), repeat('x', 2001)),
+  'peer check evidence is too long%', 'evidence over 2000 characters is refused before any rule');
+select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris',
+  format('select record_peer_check(%L, %L, %L)', :'ben', (select id from objective where code = 'CSP-01'), repeat('x', 2000))) is not null,
+  'evidence of exactly 2000 characters is accepted');
 savepoint no_consent;
 insert into consent_grant (subject_person_id, grantor_person_id, scope, status, granted_at)
 values (:'ben', '9a000000-0000-4000-8000-000000000006', 'mastery', 'denied', now());
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01'),
-  'peer check refused', 'generic refusal: the checked student''s family denied mastery');
+select pg_temp.refused_null(:'iris', pg_temp.rpc(:'ben', 'CSP-01'), 'refused (null, logged): the checked student''s family denied mastery');
 select pg_temp.owner_refused(pg_temp.peer(:'ben', 'CSP-01', 'proficient', :'iris'),
   '%mastery consent is missing%', 'owner sees the reason: consent');
 rollback to savepoint no_consent;
 insert into consent_grant (subject_person_id, grantor_person_id, scope, status, granted_at)
 values (:'iris', '9a000000-0000-4000-8000-000000000005', 'mastery', 'denied', now());
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01'),
-  'peer check refused', 'generic refusal: the checker''s family denied mastery');
+select pg_temp.refused_null(:'iris', pg_temp.rpc(:'ben', 'CSP-01'), 'refused (null, logged): the checker''s family denied mastery');
 rollback to savepoint no_consent;
 update section_roster set dropped_on = current_date
 where student_person_id = :'iris' and section_id = '2b000000-0000-4000-8000-000000000003';
-select pg_temp.refuses_with('salty_tools_student', :'iris', pg_temp.rpc(:'ben', 'CSP-01'),
-  'peer check refused', 'generic refusal: a checker who dropped the course');
+select pg_temp.refused_null(:'iris', pg_temp.rpc(:'ben', 'CSP-01'), 'refused (null, logged): a checker who dropped the course');
 rollback to savepoint no_consent;
 select pg_temp.refuses_with('salty_agent', :'iris', pg_temp.rpc(:'ben', 'CSP-01'),
   'permission denied%', 'an agent cannot call record_peer_check');
@@ -233,6 +262,10 @@ select pg_temp.owner_refused(
   format($$insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_by_role, ai_condition)
            values (%L, %L, 'proficient', %L, 'peer', 'ai_on')$$, :'ben', (select id from objective where code = 'CSP-01'), :'iris'),
   '%mastery_check_peer_shape%', 'a peer check must be AI-off (constraint)');
+select pg_temp.owner_refused(
+  format($$insert into mastery_check (student_person_id, objective_id, level, checked_by, checked_by_role, evidence)
+           values (%L, %L, 'proficient', %L, 'peer', repeat('x', 2001))$$, :'ben', (select id from objective where code = 'CSP-01'), :'iris'),
+  '%mastery_check_peer_evidence%', 'peer evidence is at most 2000 characters (constraint)');
 
 -- ---------------------------------------------------------------- a new Extending (from a teacher) can check
 select pg_temp.teacher_check(:'ben', 'TF-02', 'extending', interval '-1 hour');
