@@ -310,7 +310,9 @@ select pg_temp.refuses_with('salty_tools_teacher', :'dana', format('select retra
 select pg_temp.refuses_with('salty_tools_teacher', :'robin', format('select retract_peer_check_strike(%L, '''')', :'s1'),
   'a note%required', 'retraction needs a note');
 select (select id from peer_check_strike where mastery_check_id = :'chka') as sa \gset
-select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'robin',
+select pg_temp.refuses_with('salty_tools_teacher', :'robin', format('select retract_peer_check_strike(%L, ''not mine'')', :'s1'),
+  'strike retraction refused', '0010: a teacher of the checker who did not flag cannot retract');
+select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey',
                        format('select coalesce(retract_peer_check_strike(%L, ''Iris was checking a different objective; my mistake.'')::text, ''none'')', :'s1'))
                      = (school_today() + 6)::text,
   'R1: retracting the first strike of an incident hands the count to the strike attached to it (still suspended)');
@@ -320,7 +322,7 @@ select pg_temp.check((select string_agg(strike_id::text || ':' || strike_number,
 select pg_temp.check(pg_temp.as_text('salty_tools_teacher', :'casey',
                        format('select coalesce(retract_peer_check_strike(%L, ''Same mistake.'')::text, ''none'')', :'sa')) = 'none',
   'retracting that one too: the suspension recomputes to none');
-select pg_temp.check((select retracted_at is not null and retracted_by = :'robin' from peer_check_strike where id = :'s1')
+select pg_temp.check((select retracted_at is not null and retracted_by = :'casey' from peer_check_strike where id = :'s1')
                      and (select count(*) from peer_check_strike) = 2,
   'the retraction is recorded; the strikes are kept');
 select pg_temp.check(pg_temp.as_text('salty_tools_student', :'iris', format('select coalesce(peer_check_suspended_until(%L)::text, ''none'')', :'iris')) = 'none',

@@ -77,3 +77,4 @@ pacifica-tools must connect as a tools login role and `set local salty.person_id
   be model-callable MCP tools (pacifica-tools). 81 checks; all suites pass. Re-review clear on privacy; four
   pre-merge fixes (R1-R4: retracting an incident's first strike hands the count on, late-found checks attach
   even after the suspension, flags only at read committed, attached_to same checker/year). 94 checks.
+- 2026-12-21: 0010: only the teacher who flagged a peer check may withdraw the strike (Seno). All suites pass.

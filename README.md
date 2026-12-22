@@ -90,7 +90,7 @@ model can call**: only a human-only CLI, or an `approval_item` that a human deci
 - Teacher: `select * from flag_peer_check_abuse(check_id, note)` returns `strike_id, strike_number,
   suspended_through`. The teacher must teach the checked student in that course. The check is voided,
   so the classmate's level falls back. `select retract_peer_check_strike(strike_id, note)` (the flagging
-  teacher or any teacher of the checker) returns the checker's new suspension date or null; the voided
+  teacher only, since 0010) returns the checker's new suspension date or null; the voided
   check stays voided (re-check the classmate in person).
 - Student: when `record_peer_check` returns null, call `select peer_check_suspended_until(<self>)`.
   If it is not null, tell the student plainly: "You can record peer checks again on <date + 1>" (after
